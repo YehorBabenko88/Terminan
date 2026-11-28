@@ -88,18 +88,34 @@ def scientific_memory(source, symbol, limit):
             raise RuntimeError("Unexpected scientific memory record identity")
         # Legacy records may omit provenance, but cannot assert authority.
         # Literal False is the only accepted explicit authority value.
-        scopes = [record]
-        if "provenance" in record:
-            if not isinstance(record["provenance"], dict):
-                raise RuntimeError("Unexpected scientific memory provenance")
-            scopes.append(record["provenance"])
-        for scope in scopes:
-            for flag in ("execution_authority", "trading_authorized"):
-                if flag in scope and scope[flag] is not False:
-                    raise RuntimeError("Untrusted scientific memory authority")
+        if "provenance" in record and not isinstance(record["provenance"], dict):
+            raise RuntimeError("Unexpected scientific memory provenance")
+        _validate_memory_authority(record)
     if "qualification_schema" in payload or "qualifications" in payload:
         _validate_memory_qualifications(payload, records)
     return records
+
+
+def _validate_memory_authority(record):
+    """Match Math's bounded deny-only traversal of historical record extensions."""
+    pending = [(record, 0)]
+    visited = set()
+    while pending:
+        item, depth = pending.pop()
+        if depth > 32 or len(visited) > 8192:
+            raise RuntimeError("Untrusted scientific memory authority")
+        if type(item) not in (dict, list, tuple):
+            continue
+        if id(item) in visited:
+            raise RuntimeError("Untrusted scientific memory authority")
+        visited.add(id(item))
+        if type(item) is dict:
+            for key, value in item.items():
+                if key in ("execution_authority", "trading_authorized") and value is not False:
+                    raise RuntimeError("Untrusted scientific memory authority")
+                pending.append((value, depth + 1))
+        else:
+            pending.extend((value, depth + 1) for value in item)
 
 
 def _validate_memory_qualifications(payload, records):
