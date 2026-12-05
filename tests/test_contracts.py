@@ -274,14 +274,22 @@ class FourModuleBoundaryTests(unittest.TestCase):
             "initdb", "pg_ctl", "createdb", "create_database",
             "create_cluster", "launch_bybit",
         }
+        # The MetaScalp companion opens WebSockets only to Grid's live relay
+        # and to the local MetaScalp terminal, never to Bybit.
+        websocket_clients = {root / "companion" / "grid_live.py",
+                             root / "companion" / "runtime.py"}
         for path in root.rglob("*.py"):
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            text = path.read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"(api|stream)[-.\w]*\.bybit", str(path))
+            tree = ast.parse(text, filename=str(path))
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     names = ([alias.name for alias in node.names]
                              if isinstance(node, ast.Import) else
                              [node.module or ""])
                     for name in names:
+                        if name == "websockets" and path in websocket_clients:
+                            continue
                         self.assertFalse(
                             any(name == bad or name.startswith(bad + ".")
                                 for bad in forbidden_modules),

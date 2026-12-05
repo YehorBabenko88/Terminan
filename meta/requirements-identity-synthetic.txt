@@ -1,3 +1,0 @@
-# Reproducible property-based evidence acceptance; no native/DB extras.
-hypothesis==6.170.6
-sortedcontainers==2.4.0

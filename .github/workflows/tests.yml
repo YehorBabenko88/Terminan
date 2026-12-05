@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          # Meta Analyse history lives in Terminan (meta/, git subtree) since the 2026-12-05 consolidation.
+          # Pinned historical Terminan commit that still carried the original Meta source (meta/).
           repository: YehorBabenko88/Terminan
           ref: 9d0fb5c79a5da13b23f8daa066035b09f676a6fc
           path: upstream/meta

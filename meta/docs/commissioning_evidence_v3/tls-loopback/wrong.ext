@@ -1,3 +1,0 @@
-subjectAltName=DNS:wrong.invalid
-extendedKeyUsage=serverAuth
-basicConstraints=CA:FALSE

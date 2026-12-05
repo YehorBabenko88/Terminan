@@ -133,12 +133,32 @@ The existing Grid-only v1 instrument/history API and Unified Gateway still
 require authenticated, version-pinned real-source acceptance before paper
 history/live consumers are enabled. No real orders are supported.
 
-## Meta Analyse (absorbed)
+## MetaScalp companion (`terminan/companion`)
 
-The MetaScalp market-analytics and paper-simulation companion formerly in
-`YehorBabenko88/meta_analyse` now lives in [`meta/`](meta/) with its full Git
-history. It still installs as the `meta-analyse` package
-(`pip install -e ./meta`), uses the paper engine from `terminan/paper.py` in this
-repository, and takes its numerical kernels from the Math repository
-(`unified-math-kernels`). CI: `.github/workflows/meta.yml`.
-Meta stays experimental and never routes real orders.
+The desktop companion for the MetaScalp terminal, formerly the separate
+`YehorBabenko88/meta_analyse` repository, is part of Terminan:
+
+```
+pip install -e ".[companion]"
+TERMINAN_GRID_URL=http://grid:8000 TERMINAN_GRID_TOKEN=... terminan-companion
+```
+
+- **Market data only from Grid.** Watchlist (top 24h movers), instruments and
+  tick sizes, open interest: `/market/v1/overview` and `/instruments`.
+  Order-flow history: Grid's stored footprint (`/market/v1/footprint` with
+  `start_ms`/`end_ms`, volume per minute, price and aggressor side).
+  Live trades and the sequence-checked order book: Grid's
+  `/market/v1/live` WebSocket relay, with explicit `gap` events. The companion
+  opens no Bybit connection and no database of another module.
+- **Analysis**: footprint, tape velocity, walls/liquidity, order-flow metrics,
+  feed freshness and health, using Math's kernels (`market_profile_math`).
+- **MetaScalp**: local API discovery, opening combos, publishing verified
+  levels (`terminan/metascalp_levels.py` ownership rules) and level-crossing
+  notices. The reconciliation journal is a local SQLite file
+  (`TERMINAN_COMPANION_STATE`, default `~/.terminan/companion/`).
+- **Paper only**: the monitor uses `terminan.paper.PaperEngine`; no exchange
+  orders are ever sent.
+
+Meta's own PostgreSQL storage, Bybit archive downloader, history backfill and
+Windows service commissioning were dropped: Grid collects and stores market
+history. Tests: `pytest tests/companion` (CI: `.github/workflows/companion.yml`).
