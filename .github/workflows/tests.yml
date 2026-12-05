@@ -33,7 +33,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          repository: YehorBabenko88/meta_analyse
+          # Meta Analyse history lives in Terminan (meta/, git subtree) since the 2026-12-05 consolidation.
+          repository: YehorBabenko88/Terminan
           ref: 9d0fb5c79a5da13b23f8daa066035b09f676a6fc
           path: upstream/meta
           persist-credentials: false
