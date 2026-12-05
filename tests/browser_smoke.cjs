@@ -1,4 +1,4 @@
-const { chromium } = require('playwright');
+const { chromium } = require('@playwright/test');
 const { spawn } = require('node:child_process');
 const assert = require('node:assert/strict');
 (async () => {
