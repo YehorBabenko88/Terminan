@@ -60,4 +60,9 @@ jobs:
         run: python -m pip install --no-deps -e ..
       - run: python -m pip check
       - name: Meta regressions
-        run: python -m pytest -q --ignore=tests/test_pg18_disposable_acceptance.py -W error::RuntimeWarning
+        shell: bash
+        run: |
+          # The S1 supervisor drives a Windows-only process boundary; it runs on the Windows job.
+          extra=""
+          if [ "$RUNNER_OS" != "Windows" ]; then extra="--ignore=tests/test_s1_supervisor.py"; fi
+          python -m pytest -q --ignore=tests/test_pg18_disposable_acceptance.py $extra -W error::RuntimeWarning
