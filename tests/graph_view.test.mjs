@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 import {buildGraphLines} from '../terminan/graph_view.mjs';
 
 const THREE = {
@@ -37,8 +38,13 @@ for (const [label, mutate] of [
   ['unknown field',p=>p.qualified=true], ['wrong frame',p=>p.coordinate_frame='polar'],
 ]) test(label,()=>{const p=fixture();mutate(p);assert.throws(()=>buildGraphLines(THREE,p,material),TypeError);});
 
-test('owner G19 synthetic fixture, when physically supplied', {skip:!process.env.G19_GEOMETRY_FIXTURE}, () => {
-  const report=JSON.parse(readFileSync(process.env.G19_GEOMETRY_FIXTURE,'utf8'));
+test('owner G19 synthetic fixture, required and byte pinned', () => {
+  const raw=readFileSync(new URL('./fixtures/g19_geometry.json', import.meta.url));
+  assert.equal(createHash('sha256').update(raw).digest('hex'), '506662d97be874b205b9c1f9640bbdae384899fb36860a93de43d731cdec70f8');
+  const report=JSON.parse(raw);
+  assert.equal(report.qualified,false);
+  assert.equal(report.execution_authority,false);
+  assert.equal(report.trading_authorized,false);
   assert.equal(report.geometry.owner_receipt,'SYNTHETIC-NOT-AUTHENTICATED');
   const p=JSON.parse(Buffer.from(report.geometry.raw_b64,'base64').toString('utf8'));
   const result=buildGraphLines(THREE,p,material);

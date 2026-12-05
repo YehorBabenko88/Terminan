@@ -1,0 +1,58 @@
+{
+  "contract": "math.graph.read.v1-review",
+  "graph_schema_version": 3,
+  "status": "READY",
+  "scope": {
+    "source": "fixture",
+    "symbol": "SYNTH",
+    "instrument_id": "SYNTH",
+    "setup_type": "review",
+    "epoch": 0,
+    "revision": 1,
+    "decision_lower_ms": 130,
+    "decision_upper_ms": 140
+  },
+  "observations": [
+    {
+      "source": "fixture",
+      "symbol": "SYNTH",
+      "instrument_id": "SYNTH",
+      "setup_type": "review",
+      "journal_event_id": 7,
+      "source_event_id": 5,
+      "epoch": 0,
+      "revision": 1,
+      "event_ts_ms": 100,
+      "availability_upper_ms": 110,
+      "maturity_upper_ms": 120,
+      "decision_lower_ms": 130,
+      "decision_upper_ms": 140,
+      "roster_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "model_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "output_sha256": "55af5b1d18b0d9ddda33273d987fd0579ef9b07af3a077c79d0accb6c8f17127",
+      "state": "state",
+      "source_event_kind": "fixture",
+      "declared_input_sha256": "f6a7c9f8ba78013b6bf771261dd57fe97d3651ebf1b7a7b1a163ed7574ae4a6e",
+      "geometry_state_binding_sha256": "b45753deed96972489ebfbff39d7924bb8bc78722875bcb7cd4508d721b2372f",
+      "input_tensor_sha256": "54fa662ed0430c07b3b18892a526d9a195fe52d62bf247c6ae5ea62340254398",
+      "learned_state_sha256": "659f140bec57bb8f0424f6c36a4a3af4ffaf6abf8b7bc578f8f22a59cdca2f52",
+      "model_parameters_sha256": "1e32323047fc93b085cf7dc987bac72fb496313c1bf9b1009fdfd314281cec7a",
+      "structural_output_sha256": "5bb15cf47f6b4d020d30b506e3bb75b4e8afac7b3d8c0e9fb9ecd8559511adc2",
+      "commitments_sha256": "add3121d79e31cfc2e277d715930dc82f1d735e0fbccae5d7341a41e5eb82621"
+    }
+  ],
+  "geometry": {
+    "status": "AVAILABLE",
+    "journal_event_id": 7,
+    "geometry_state_binding_sha256": "b45753deed96972489ebfbff39d7924bb8bc78722875bcb7cd4508d721b2372f",
+    "raw_sha256": "268081e3c9e4cfe3bbc3444d7873af876394518be8c42730d90425db6e742e13",
+    "raw_byte_length": 215,
+    "raw_b64": "eyJlbmNvZGluZyI6Im1hdGguc3BoZXJlLmdlb21ldHJ5LnYxLXJldmlldyIsImNvb3JkaW5hdGVfZnJhbWUiOiJjYXJ0ZXNpYW5feHl6IiwidW5pdHMiOiJzeW50aGV0aWMiLCJjZW50ZXIiOlswLDAsMF0sInJhZGl1cyI6MSwidmVydGV4X2lkcyI6WyJhIiwiYiIsImMiXSwicG9zaXRpb25zIjpbWzEsMCwwXSxbMCwxLDBdLFswLDAsMV1dLCJlZGdlcyI6W1swLDFdLFsxLDJdXX0=",
+    "owner_receipt": "SYNTHETIC-NOT-AUTHENTICATED"
+  },
+  "evidence_admission": "BLOCKED",
+  "causality_status": "UNVERIFIED",
+  "qualified": false,
+  "execution_authority": false,
+  "trading_authorized": false
+}
