@@ -5,37 +5,13 @@ is a durable audit index, not a substitute for reading the terminal's state.
 """
 from __future__ import annotations
 import asyncio
-import hashlib
 import logging
 from decimal import Decimal
 
 LOG = logging.getLogger(__name__)
-PREFIX = "meta_analyse:"
-
-def signature(symbol, level):
-    raw = f"{symbol}|{level.timeframe}|{level.kind}|{level.source_start.isoformat()}|{level.price}"
-    return hashlib.sha256(raw.encode()).hexdigest()[:24]
-
-def owned_id(row):
-    if not isinstance(row, dict):
-        return None
-    note = str(row.get("note") or row.get("Note") or "")
-    if not note.startswith(PREFIX):
-        return None
-    value = row.get("id", row.get("Id"))
-    try:
-        return int(value)
-    except (ValueError, TypeError):
-        return None
-
-def parse_rows(response):
-    if isinstance(response, list):
-        return response
-    if isinstance(response, dict):
-        for key in ("items", "list", "levels", "data"):
-            if isinstance(response.get(key), list):
-                return response[key]
-    raise ValueError("Unknown MetaScalp levels response; refusing destructive synchronization")
+# Signature, ownership and response parsing are shared with Terminan's
+# MetaScalp publication gate; keep a single implementation there.
+from terminan.metascalp_levels import PREFIX, owned_id, parse_rows, signature  # noqa: F401
 
 class LevelSync:
     def __init__(self, terminal):
