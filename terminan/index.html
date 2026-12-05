@@ -98,4 +98,8 @@ async function refresh() {
   }
 }
 el('search').oninput=list;el('refresh').onclick=refresh;el('tf').onchange=refresh;el('showlevels').onchange=refresh;(async()=>{try{el('status').textContent=JSON.stringify(await api('/api/status'),null,2);all=await api('/api/instruments');if(!all.length){el('source').textContent='Grid: EMPTY_OR_UNAVAILABLE';reportState('UNAVAILABLE','Math producer недоступен · UNAVAILABLE');return}symbol=all[0];list();await refresh()}catch(e){el('error').textContent=e.message;reportState('UNAVAILABLE','Math producer недоступен · UNAVAILABLE')}})();
+</script><script type="module">
+import {buildGraphLines} from '/assets/graph_view.mjs';
+// Loading the adapter does not authorize or render geometry.
+if (typeof buildGraphLines === 'function') document.getElementById('graph-state').dataset.adapter = 'LOADED';
 </script></html>

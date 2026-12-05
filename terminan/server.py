@@ -13,6 +13,9 @@ class Handler(BaseHTTPRequestHandler):
         if url.path in ("/", "/monitor"):
             body = files("terminan").joinpath("monitor.html" if url.path == "/monitor" else "index.html").read_bytes()
             self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8")
+        elif url.path == "/assets/graph_view.mjs":
+            body = files("terminan").joinpath("graph_view.mjs").read_bytes()
+            self.send_response(200); self.send_header("Content-Type","text/javascript; charset=utf-8")
         elif url.path.startswith("/api/"):
             q = parse_qs(url.query)
             symbol = q.get("symbol",["BTCUSDT"])[0]
