@@ -7,6 +7,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -20,6 +22,21 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npx playwright install --with-deps chromium
       - run: node tests/browser_smoke.cjs
+      - name: Exact source and reverse-check evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          base=8038da5bc5fd2efc9e2c0112390e84a839802253
+          git rev-parse HEAD HEAD^{tree} > evidence/identity.txt
+          git merge-base "$base" HEAD >> evidence/identity.txt
+          git merge-base fee79f4b15fc1f9efcff9ca12c403688b0026260 HEAD >> evidence/identity.txt
+          git diff --binary "$base" HEAD > evidence/S19.patch
+          git diff --name-status "$base" HEAD > evidence/changed-paths.txt
+          git apply --reverse --check evidence/S19.patch
+          printf 'reverse apply check PASS (no remote revert)\n' > evidence/rollback.txt
+          git archive --format=zip --output=evidence/source.zip HEAD
+          git ls-tree -r HEAD > evidence/git-tree.txt
+          sha256sum evidence/* dist/terminan.pyz package-lock.json > SHA256SUMS
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -27,3 +44,5 @@ jobs:
           path: |
             dist/terminan.pyz
             package-lock.json
+            evidence/
+            SHA256SUMS

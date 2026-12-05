@@ -45,10 +45,16 @@ async function refresh() {
   el('footprint').textContent = 'Загрузка…';
   reportState('LOADING', 'Загрузка отчётов…');
   draw([]);
-  const levels = await api('/api/levels?' + selected).catch(() => []);
-  if (generation !== refreshGeneration) return;
-  currentLevels = Array.isArray(levels) ? levels : [];
-  el('levels').textContent = currentLevels.length ? currentLevels.length + ' активных уровней' : 'Нет доступных уровней';
+  try {
+    const levels = await api('/api/levels?' + selected);
+    if (generation !== refreshGeneration) return;
+    if (!Array.isArray(levels)) throw Error('Invalid owner levels');
+    currentLevels = levels;
+    el('levels').textContent = levels.length ? levels.length + ' активных уровней' : 'EMPTY_OR_UNAVAILABLE';
+  } catch {
+    if (generation !== refreshGeneration) return;
+    el('levels').textContent = 'Owner levels · UNAVAILABLE';
+  }
   try {
     const logs = await api('/api/logs?' + selected);
     if (generation !== refreshGeneration) return;
@@ -91,5 +97,5 @@ async function refresh() {
     reportState('UNAVAILABLE', 'Math producer недоступен · UNAVAILABLE');
   }
 }
-el('search').oninput=list;el('refresh').onclick=refresh;el('tf').onchange=refresh;el('showlevels').onchange=refresh;(async()=>{try{el('status').textContent=JSON.stringify(await api('/api/status'),null,2);all=await api('/api/instruments');if(!all.length){el('source').textContent='Grid: EMPTY_OR_UNAVAILABLE';return}symbol=all[0];list();await refresh()}catch(e){el('error').textContent=e.message;reportState('UNAVAILABLE','Math producer недоступен · UNAVAILABLE')}})();
+el('search').oninput=list;el('refresh').onclick=refresh;el('tf').onchange=refresh;el('showlevels').onchange=refresh;(async()=>{try{el('status').textContent=JSON.stringify(await api('/api/status'),null,2);all=await api('/api/instruments');if(!all.length){el('source').textContent='Grid: EMPTY_OR_UNAVAILABLE';reportState('UNAVAILABLE','Math producer недоступен · UNAVAILABLE');return}symbol=all[0];list();await refresh()}catch(e){el('error').textContent=e.message;reportState('UNAVAILABLE','Math producer недоступен · UNAVAILABLE')}})();
 </script></html>

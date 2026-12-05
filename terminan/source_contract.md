@@ -1,28 +1,11 @@
-# Source-owned integration contract (proposal v1)
+# Source ownership — REVIEW S19
 
-Terminan must not connect to Bybit or run a market-data WebSocket. Cluster Grid owns exchange subscriptions and authoritative data; Strattester owns historical strategies and simulation execution. Both sources should expose authenticated internal read-only APIs / event streams on the existing private network. Terminan consumes them, with no new database.
+Grid owns market data and market-derived authoritative observations. Math owns the strategy registry, hypothesis lifecycle, trading calculations, backtesting, PaperEngine, scientific memory and Graph. Terminan is read-only UI and a consumer of approved operations; it has no strategy engine or registry. UNI owns composition and custody.
 
-## Cluster Grid gateway
+The current Terminan legacy display reads only the existing Grid loopback HTTP gateway at 127.0.0.1:18766. Source reference: Grid REVIEW 82e3b31aaec1e80e9116a48f3b544c3c878556bf, grid/terminan_gateway.py. GET /v1/instruments, /v1/candles, /v1/footprint and /v1/nodes are legacy unqualified display. Candles are 1m only. No donor SQLite, direct Grid database, float-to-exact upgrade, or claim of authenticated source identity. The endpoint contract and actual producer parity remain subject to UNI B/D ACK.
 
-- GET /internal/v1/instruments: symbol, state (active/delisted), supported timeframes, freshness.
-- GET /internal/v1/candles?symbol=&timeframe=&from_ms=&to_ms=: closed/open flag, OHLCV, source timestamps.
-- GET /internal/v1/footprint?symbol=&from_ms=&to_ms=: 1m price-level buy/sell volume, POC, source watermark, missing coverage intervals.
-- GET /internal/v1/book/snapshot?symbol=: sequence, bids/asks, event timestamp; returns UNAVAILABLE if no source book snapshot.
-- GET /internal/v1/tape?symbol=&from_ms=&to_ms=: source-executed trades, not aggregate candle volume.
-- GET /internal/v1/events?symbol=&cursor=: incremental book/tape events with sequence and reconnect gap detection; transport is source-owned. Terminan does not open an exchange WebSocket.
+Grid v2 exact semantics and internal qualified admission are not bound. Missing data, unsupported timeframes and unbound Math reports/levels return unavailable; never infer empty source coverage or zero financial values. The previous Strattester gateway proposal and independent registry implementation are preserved in parent Git history, not active runtime.
 
-## Strattester gateway
+G18 read_observed_states schema3 (UI_CONTRACT.md SHA256 cf28866c3df9ac1b90221b21c0cb4d59d6352fa379c6d7d5cba7ddb654ca6281) is a read-only metadata handoff; no approved HTTP route or geometry is established. Graph and Three.js stay unbound until actual Math owner result transport, coordinates/edges and dependency lock are supplied. Do not construct coordinates locally or create a second journal/engine.
 
-- GET /internal/v1/runs?symbol=: immutable run ID, strategy/version, timeframe, dataset fingerprint, parameters, coverage, completion/fencing status.
-- GET /internal/v1/runs/{run_id}/trades?cursor=: authoritative per-trade entry/exit timestamps, price, direction, quantity, fees, realized PnL, stop/target, reason, execution assumptions.
-- GET /internal/v1/runs/{run_id}/signals?cursor=: evaluated strategy events, including POC-close signals with candle timestamp, POC level, direction, decision reason and whether an order was actually simulated.
-- GET /internal/v1/runs/{run_id}/metrics: metrics and denominator, sample count, drawdown, fee/slippage assumptions.
-- GET /internal/v1/science?run_id=: method/version, hypotheses, datasets, confidence, out-of-sample splits, charts, artifacts and publication/fencing status.
-
-## Semantics
-
-All event times are UTC Unix milliseconds. Candles are keyed by open time and timeframe. Event markers are not snapped to the nearest candle when timestamps differ. Never invent trades from aggregate metrics or infer real fills from signal events. Filter run results by symbol and exact dataset fingerprint. No look-ahead: a POC-close decision at minute T is available only after that candle closes; a trade fill cannot be backdated to that candle close unless execution evidence exists. Footprint POC ties are resolved deterministically. Distinguish historical, partial, stale, unavailable and live states. For large history, paginate and cap rows; no unbounded queries. API versions evolve additively; unknown fields are ignored. Scientific visualizations must label in-sample vs out-of-sample.
-
-## Security and reliability
-
-Read-only credentials, allowlisted private hosts, no trading keys in Terminan, request timeouts, bounded concurrency, cache headers and explicit stale watermarks. Source workers should publish through their own bounded queues and never block ingestion for a slow viewer. Sequence gaps force resync from snapshot. Tests must cover duplicate events, late/out-of-order messages, restart, delisting, gaps, stale data, absent L2, partial fills, fee accounting, run version drift, source outages, timezones and dataset consistency.
+The package and browser smoke test qualify only the isolated REVIEW startup/unavailable path. No execution authority, live orders, deployment or full producer parity.

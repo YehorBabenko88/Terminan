@@ -16,11 +16,15 @@ const assert = require('node:assert/strict');
     const errors=[];
     page.on('pageerror', e=>errors.push(e.message));
     await page.goto('http://127.0.0.1:8765/');
-    await page.waitForFunction(()=>document.querySelector('#research-state').dataset.state==='UNAVAILABLE');
+    await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('V1_LEGACY_DISPLAY_NOT_ATTESTED') && document.querySelector('#research-state').dataset.state==='UNAVAILABLE');
     assert.equal(await page.locator('#research-state').getAttribute('data-state'),'UNAVAILABLE');
     assert.match(await page.locator('#status').innerText(),/V1_LEGACY_DISPLAY_NOT_ATTESTED/);
     const r=await page.request.get('http://127.0.0.1:8765/api/research?symbol=BTCUSDT');
     assert.equal(r.status(),503);
+    await page.goto('http://127.0.0.1:8765/monitor');
+    await page.waitForFunction(()=>document.querySelector('#error').textContent.includes('Мониторинг недоступен'));
+    assert.equal(await page.locator('#online').innerText(),'—');
+    assert.equal(await page.locator('#source').innerText(),'UNAVAILABLE');
     assert.deepEqual(errors,[]);
     console.log('Packaged browser smoke: PASS (unbound sources only)');
   }finally{if(browser)await browser.close();child.kill();}
