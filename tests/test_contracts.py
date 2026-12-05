@@ -294,12 +294,11 @@ class FourModuleBoundaryTests(unittest.TestCase):
                                 else "")
                     self.assertNotIn(function, forbidden_calls, str(path))
 
-    def test_pg_legacy_adapter_is_explicitly_read_only(self):
+    def test_grid_client_is_get_only(self):
         from terminan import data
-        source = inspect.getsource(data.grid_query)
-        self.assertIn("default_transaction_read_only=on", source)
-        self.assertIn("statement_timeout=3000", source)
-        self.assertNotIn("autocommit=True", source)
+        source = inspect.getsource(data.grid_get)
+        self.assertIn('conn.request("GET"', source)
+        self.assertNotIn("POST", source)
 
     def test_math_sdk_is_optional_and_no_strategy_code_lives_in_math(self):
         from terminan.paper import PaperEngine

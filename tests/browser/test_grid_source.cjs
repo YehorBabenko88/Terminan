@@ -6,28 +6,18 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { chromium } = require('playwright-core');
 
-test('the Grid panel clears stale state and never promotes unqualified data', async () => {
+test('the terminal shows Grid data, candle POC and fails closed on unmarked data', async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
   try {
     const page = await browser.newPage();
     const pageErrors = [];
     page.on('pageerror', error => pageErrors.push(error.message));
     const html = fs.readFileSync(path.join(__dirname, '../../terminan/index.html'), 'utf8');
-    const unavailable = {
-      api_version: { major: 1, minor: 0 },
-      producer: 'bybit-cluster-grid',
-      connection: 'UNAVAILABLE',
-      market_data: 'UNAVAILABLE',
-      database: 'UNAVAILABLE',
-      candles: 'UNAVAILABLE',
-      footprint: 'UNAVAILABLE',
-      live_l2: false,
-      execution_authority: false,
-    };
-    let reply = unavailable;
+    const base = { producer: 'bybit-cluster-grid', api: 'grid.market.v1', live_l2: false,
+                   execution_authority: false };
+    let reply = { ...base, connection: 'NOT_CONFIGURED', instruments: 0 };
     let release;
-    let legacyMarked = true;
-    let gridCandleRequests = 0;
+    let marked = true;
     let pauseCandle = null;
     await page.route('http://127.0.0.1:8765/**', async route => {
       const url = new URL(route.request().url());
@@ -38,16 +28,18 @@ test('the Grid panel clears stale state and never promotes unqualified data', as
         if (reply === null) await route.abort();
         else await route.fulfill({ json: reply });
       } else if (url.pathname === '/api/instruments' || url.pathname === '/api/candles') {
-        const headers = legacyMarked ? { 'X-Terminan-Data-Status': 'OFFLINE_LEGACY_UNVERIFIED' } : {};
-        const candle = { t: 0, o: 100, h: 110, l: 90, c: 105 };
+        const headers = marked ? { 'X-Terminan-Data-Status': 'grid.market.v1' } : {};
+        const candle = { t: 0, o: '100', h: '110', l: '90', c: '105', poc: '101', complete: true };
         if (url.pathname === '/api/candles' && url.searchParams.get('timeframe') === '1m' && pauseCandle) {
           await pauseCandle;
         }
         const rows = url.pathname === '/api/instruments' ? ['BTCUSDT'] :
-          url.searchParams.get('timeframe') === '5m' ? [candle, { ...candle, t: 300000 }] : [candle];
+          url.searchParams.get('timeframe') === '5m'
+            ? [candle, { ...candle, t: 300000, complete: false }] : [candle];
         await route.fulfill({ headers, json: rows });
+      } else if (url.pathname === '/api/levels') {
+        await route.fulfill({ json: [{ timeframe: '1h', side: 'high', price: 108, origin_ms: 0, confirmed_ms: 3600000 }] });
       } else {
-        if (url.pathname === '/api/grid/candles') gridCandleRequests++;
         await route.fulfill({ json: url.pathname === '/api/status' ? {} : [] });
       }
     });
@@ -57,14 +49,22 @@ test('the Grid panel clears stale state and never promotes unqualified data', as
     });
     await goto();
     await waitForState('unavailable');
-    await page.locator('#chartmsg').filter({ hasText: 'OFFLINE_LEGACY_UNVERIFIED' }).waitFor({ timeout: 4000 });
-    assert.match(await page.locator('#source').innerText(), /OFFLINE_LEGACY_UNVERIFIED/);
-    legacyMarked = false;
+    assert.match(await page.locator('#grid-quality').innerText(), /TERMINAN_GRID_URL/);
+    await page.locator('#chartmsg').filter({ hasText: 'grid.market.v1' }).waitFor({ timeout: 4000 });
+    assert.match(await page.locator('#chartmsg').innerText(), /POC/);
+    assert.match(await page.locator('#levels').innerText(), /1 активных уровней/);
+    // The candle's POC is drawn as a yellow mark on the canvas.
+    const yellow = await page.evaluate(() => {
+      const c = document.getElementById('chart');
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      for (let i = 0; i < d.length; i += 4) if (d[i] === 0xf2 && d[i + 1] === 0xd1 && d[i + 2] === 0x4b) return true;
+      return false;
+    });
+    assert.equal(yellow, true);
+    marked = false;
     await page.locator('#refresh').click();
     await page.locator('#error').filter({ hasText: 'Происхождение данных не указано' }).waitFor({ timeout: 4000 });
-    assert.doesNotMatch(await page.locator('#chartmsg').innerText(), /OFFLINE_LEGACY_UNVERIFIED/);
-    assert.equal(gridCandleRequests, 0);
-    legacyMarked = true;
+    marked = true;
     let resumeCandle;
     pauseCandle = new Promise(resolve => { resumeCandle = resolve; });
     const oldCandle = event => new URL(event.url()).searchParams.get('timeframe') === '1m';
@@ -74,25 +74,26 @@ test('the Grid panel clears stale state and never promotes unqualified data', as
     await page.locator('#tf').selectOption('5m');
     const currentChart = page.locator('#chartmsg').filter({ hasText: '2 свечей' });
     await currentChart.waitFor({ timeout: 4000 });
+    assert.match(await page.locator('#chartmsg').innerText(), /не закрыта/);
     const staleResponse = page.waitForResponse(oldCandle, { timeout: 4000 });
     resumeCandle();
     pauseCandle = null;
     await staleResponse;
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.equal(await currentChart.count(), 1);
+
     const button = page.getByRole('button', { name: 'Проверить Grid' });
-    reply = { ...unavailable, connection: 'CONNECTED_UNQUALIFIED', database: 'READ_ONLY' };
+    reply = { ...base, connection: 'CONNECTED', instruments: 7 };
     await button.focus();
     await page.keyboard.press('Enter');
-    await waitForState('unqualified');
-    assert.match(await page.locator('#grid-quality').innerText(), /Происхождение не подтверждено/);
+    await waitForState('connected');
+    assert.match(await page.locator('#grid-quality').innerText(), /7 инструментов/);
 
     reply = new Promise(resolve => { release = resolve; });
     await button.click();
     await waitForState('checking');
     assert.equal(await button.isDisabled(), true);
-    assert.doesNotMatch(await page.locator('#grid-quality').innerText(), /База доступна/);
-    reply = { ...unavailable, connection: 'CONNECTED_UNQUALIFIED', live_l2: true };
+    reply = { ...base, connection: 'UNAVAILABLE', instruments: 0 };
     release();
     await waitForState('unavailable');
 
@@ -100,10 +101,6 @@ test('the Grid panel clears stale state and never promotes unqualified data', as
     await button.click();
     await waitForState('unavailable');
     assert.equal(await button.isEnabled(), true);
-    reply = { ...unavailable, connection: 'CONNECTED_UNQUALIFIED' };
-    await goto();
-    await waitForState('unqualified');
-    assert.equal(await page.locator('#grid-quality').count(), 1);
     assert.deepEqual(pageErrors, []);
   } finally {
     await browser.close();

@@ -1,40 +1,33 @@
 # Terminan
 
-Read-only research terminal for Strattester and Bybit Cluster Grid. No order submission.
+Read-only research terminal for Bybit Cluster Grid. No order submission.
 
 Run with Python 3.12 or later: `python -m terminan`. Open http://127.0.0.1:8765.
 
-Optional environment variables:
+Terminan opens no other module's database. All data comes from Grid's
+read-only HTTP API (`/market/v1`, see Grid's README):
 
-- `TERMINAN_STRATTESTER_DB`: existing SQLite candles database.
-- `TERMINAN_RESULTS_DB`: existing SQLite research results database.
-- `TERMINAN_GRID_DSN`: PostgreSQL connection string (install `psycopg[binary]` separately; use read-only database credentials).
+- `TERMINAN_GRID_URL`: Grid coordinator base URL, e.g. `http://127.0.0.1:8000`.
+- `TERMINAN_GRID_TOKEN`: Grid's shared token (`GRID_SHARED_TOKEN`), sent as `x-grid-token`.
 
-Test with `python -m unittest discover -s tests -v`.
+| Terminan route | Grid source |
+|---|---|
+| `/api/instruments` | `/market/v1/instruments` |
+| `/api/candles?symbol&timeframe` | `/market/v1/candles` (OHLC, volume, delta, POC per candle) |
+| `/api/grid/footprint?symbol` | `/market/v1/footprint`, summed per price over the last hour |
+| `/api/levels?symbol` | 1h/4h/1d candles; untouched levels computed by Math (`untouched_timeframe_levels`) on closed candles only |
+| `/api/research?symbol` | `/market/v1/research` (Strattester results) |
+| `/api/monitor` | `/market/v1/nodes` |
+| `/api/grid/source`, `/api/status` | connection state: `NOT_CONFIGURED`, `UNAVAILABLE` or `CONNECTED` |
 
-The initial UI supports instrument selection, candle chart, footprint rows and research result JSON. DOM, tape and live trading are deliberately disabled pending a versioned streaming adapter and independent validation. The service only binds to loopback and does not modify source databases.
+Without `TERMINAN_GRID_URL` every view is empty. When Grid fails or answers
+outside the contract, routes return 503 `{"error": "Grid unavailable"}`
+without details. Responses are capped at 4 MiB; redirects are not followed.
 
-## Grid capability probe (read-only, optional)
+Test with `python -m pytest -q tests`.
 
-Terminan can query the **existing Grid** v1 capability/health endpoints on the
-same Windows host without connecting to Bybit or creating a PostgreSQL cluster.
-Set `TERMINAN_GRID_API_PORT` to the decimal port already used by
-`grid.terminan_gateway` (for example `18766` only when that service is
-actually running). Only `127.0.0.1` is contacted; URLs, arbitrary hosts,
-redirects, inherited proxies and credentials are not accepted.
-
-- `GET /api/grid/source` returns bounded, version-checked source availability.
-- `GET /api/status` includes a `grid_source` field with the same state.
-- `CONNECTED_UNQUALIFIED` means the Grid API answered, **not** that candles,
-  public WebSocket, live prices, or experiment data are verified.
-- `database: READ_ONLY` is a limited Grid health observation, not a market
-  completeness or scientific evidence claim.
-
-Existing legacy SQLite and explicit read-only PostgreSQL adapters are retained
-temporarily for compatibility and are **not** promoted to qualified/live data.
-No new service, market collector, exchange client, database writer or trading
-order API is introduced by this probe. Remote fleet access and authentication
-remain Unified System's responsibility. Release remains NO_GO.
+DOM, tape and live trading are deliberately disabled pending a streaming L2
+adapter. The service only binds to loopback.
 
 ## Offline paper replay (Stage 8, NO_GO)
 

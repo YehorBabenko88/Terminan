@@ -79,21 +79,20 @@ class Handler(BaseHTTPRequestHandler):
                 elif url.path == "/api/instruments": result = data.instruments()
                 elif url.path == "/api/candles": result = data.candles(symbol,timeframe)
                 elif url.path == "/api/research": result = data.research(symbol)
-                elif url.path == "/api/levels":
-                    data.validate(symbol)
-                    raise RuntimeError("qualified Grid timeframe series unavailable")
+                elif url.path == "/api/levels": result = levels_for(symbol)
                 elif url.path == "/api/logs":
                     data.validate(symbol)
                     result={"symbol":symbol,"events":[],"state":"SOURCE_ADAPTER_NOT_CONNECTED"}
-                elif url.path == "/api/grid/candles": result = data.grid_candles(symbol)
                 elif url.path == "/api/grid/footprint": result = data.footprint(symbol)
                 elif url.path == "/api/grid/source": result = data.grid_source_status()
-                elif url.path == "/api/status": result = {"mode":"READ_ONLY","strattester":bool(os.environ.get("TERMINAN_STRATTESTER_DB")),"grid":bool(os.environ.get("TERMINAN_GRID_DSN") or os.environ.get("TERMINAN_GRID_API_PORT")),"grid_source":data.grid_source_status(),"research":bool(os.environ.get("TERMINAN_RESULTS_DB"))}
+                elif url.path == "/api/status": result = {"mode":"READ_ONLY","grid_source":data.grid_source_status()}
                 else: return self.send_error(404)
                 body = json.dumps(result,allow_nan=False,default=str).encode()
                 self.send_response(200); self.send_header("Content-Type","application/json; charset=utf-8")
                 if url.path in ("/api/instruments", "/api/candles"):
-                    self.send_header("X-Terminan-Data-Status", "OFFLINE_LEGACY_UNVERIFIED")
+                    self.send_header("X-Terminan-Data-Status", data.GRID_API)
+            except data.GridUnavailable:
+                body = b'{"error":"Grid unavailable"}'; self.send_response(503); self.send_header("Content-Type","application/json")
             except ValueError as exc:
                 body = json.dumps({"error":str(exc)}).encode(); self.send_response(400); self.send_header("Content-Type","application/json")
             except Exception:
@@ -102,6 +101,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(404)
         self.send_header("Cache-Control","no-store"); self.send_header("X-Content-Type-Options","nosniff"); self.send_header("Content-Security-Policy","default-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'")
         self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
+
+LEVEL_TIMEFRAMES = ("1h", "4h", "1d")
+
+
+def levels_for(symbol, now_ms=None):
+    """Untouched H1/H4/D1 levels from Grid candles, computed by Math."""
+    import time
+    from .levels import merge_levels
+    data.validate(symbol)
+    if data.grid_endpoint() is None:
+        return []
+    series = {tf: data.candles(symbol, tf, 1000) for tf in LEVEL_TIMEFRAMES}
+    as_of = int(time.time() * 1000) if now_ms is None else now_ms
+    return merge_levels(series, as_of, tick_size=data.tick_size(symbol))
+
 
 def run():
     host=os.environ.get("TERMINAN_HOST","127.0.0.1")
