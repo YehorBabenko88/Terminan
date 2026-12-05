@@ -15,10 +15,16 @@ jobs:
       - run: python -m unittest discover -s tests -v
       - run: python -m compileall -q terminan
       - run: python scripts/build_package.py
-      - run: sha256sum dist/terminan.pyz package-lock.json
+      - name: Reproducible package check
+        run: |
+          cp dist/terminan.pyz /tmp/terminan-first.pyz
+          python scripts/build_package.py
+          cmp /tmp/terminan-first.pyz dist/terminan.pyz
+          sha256sum dist/terminan.pyz package-lock.json
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - run: node --test tests/graph_view.test.mjs
       - run: npm ci --ignore-scripts
       - run: npx playwright install --with-deps chromium
       - run: node tests/browser_smoke.cjs
