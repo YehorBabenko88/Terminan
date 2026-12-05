@@ -4,7 +4,7 @@
 <div id="grid-quality" class="muted" role="status" aria-atomic="true"></div>
 <p><button id="grid-check" type="button">Проверить Grid</button></p>
 <h2>ПОДКЛЮЧЕНИЯ</h2><pre id="status"></pre><p id="error"></p></section></main><script>
-let symbol='BTCUSDT', all=[], currentLevels=[];const el=id=>document.getElementById(id);const LEGACY='OFFLINE_LEGACY_UNVERIFIED';async function api(path,source){const r=await fetch(path);const v=await r.json();if(!r.ok)throw Error(v.error||'Unavailable');if(source&&(!Array.isArray(v)||r.headers.get('X-Terminan-Data-Status')!==source))throw Error('Происхождение данных не указано');return v}function draw(rows){const c=el('chart'),dpr=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*dpr;c.height=h*dpr;const x=c.getContext('2d');x.scale(dpr,dpr);x.clearRect(0,0,w,h);if(!rows.length){el('chartmsg').textContent='Нет свечей в подключённой базе';return}el('chartmsg').textContent=rows.length+' свечей · '+LEGACY+' · локальная история Strattester, происхождение не подтверждено';const hi=Math.max(...rows.map(r=>Number(r.h))),lo=Math.min(...rows.map(r=>Number(r.l)));const y=p=>10+(hi-p)/Math.max(hi-lo,1e-9)*(h-20),dx=w/rows.length;currentLevels.forEach(l=>{if(!el('showlevels').checked||l.price<lo||l.price>hi)return;x.strokeStyle=l.side==='high'?'#f0b66e':'#75a9f5';x.setLineDash([5,4]);x.beginPath();x.moveTo(0,y(l.price));x.lineTo(w,y(l.price));x.stroke();x.setLineDash([]);x.fillStyle=x.strokeStyle;x.fillText(l.timeframe+' '+l.side+' '+l.price,5,Math.max(12,y(l.price)-3))});rows.forEach((r,i)=>{let up=Number(r.c)>=Number(r.o);x.strokeStyle=x.fillStyle=up?'#43bea2':'#e0717b';const px=(i+.5)*dx;x.beginPath();x.moveTo(px,y(Number(r.h)));x.lineTo(px,y(Number(r.l)));x.stroke();x.fillRect(px-dx*.28,Math.min(y(Number(r.o)),y(Number(r.c))),Math.max(1,dx*.56),Math.max(1,Math.abs(y(Number(r.o))-y(Number(r.c)))))})}function list(){el('symbols').replaceChildren();const filter=el('search').value.toUpperCase();all.filter(s=>s.includes(filter)).slice(0,150).forEach(s=>{let b=document.createElement('button');b.className='instrument'+(s===symbol?' active':'');b.textContent=s;b.onclick=()=>{symbol=s;list();refresh()};el('symbols').append(b)})}let refreshGeneration = 0;
+let symbol='BTCUSDT', all=[], currentLevels=[];const el=id=>document.getElementById(id);const GRID='grid.market.v1';async function api(path,source){const r=await fetch(path);const v=await r.json();if(!r.ok)throw Error(v.error||'Unavailable');if(source&&(!Array.isArray(v)||r.headers.get('X-Terminan-Data-Status')!==source))throw Error('Происхождение данных не указано');return v}function draw(rows){const c=el('chart'),dpr=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*dpr;c.height=h*dpr;const x=c.getContext('2d');x.scale(dpr,dpr);x.clearRect(0,0,w,h);if(!rows.length){el('chartmsg').textContent='Нет свечей в подключённой базе';return}const open=rows.filter(r=>!r.complete).length;el('chartmsg').textContent=rows.length+' свечей · Grid '+GRID+(open?' · последняя свеча не закрыта':'')+' · жёлтая черта — POC свечи (Math)';const hi=Math.max(...rows.map(r=>Number(r.h))),lo=Math.min(...rows.map(r=>Number(r.l)));const y=p=>10+(hi-p)/Math.max(hi-lo,1e-9)*(h-20),dx=w/rows.length;currentLevels.forEach(l=>{if(!el('showlevels').checked||l.price<lo||l.price>hi)return;x.strokeStyle=l.side==='high'?'#f0b66e':'#75a9f5';x.setLineDash([5,4]);x.beginPath();x.moveTo(0,y(l.price));x.lineTo(w,y(l.price));x.stroke();x.setLineDash([]);x.fillStyle=x.strokeStyle;x.fillText(l.timeframe+' '+l.side+' '+l.price,5,Math.max(12,y(l.price)-3))});rows.forEach((r,i)=>{let up=Number(r.c)>=Number(r.o);x.strokeStyle=x.fillStyle=up?'#43bea2':'#e0717b';const px=(i+.5)*dx;x.beginPath();x.moveTo(px,y(Number(r.h)));x.lineTo(px,y(Number(r.l)));x.stroke();x.fillRect(px-dx*.28,Math.min(y(Number(r.o)),y(Number(r.c))),Math.max(1,dx*.56),Math.max(1,Math.abs(y(Number(r.o))-y(Number(r.c)))));if(r.poc!=null&&isFinite(Number(r.poc))){x.fillStyle='#f2d14b';x.fillRect(px-Math.max(1,dx*.4),y(Number(r.poc))-1,Math.max(2,dx*.8),2)}})}function list(){el('symbols').replaceChildren();const filter=el('search').value.toUpperCase();all.filter(s=>s.includes(filter)).slice(0,150).forEach(s=>{let b=document.createElement('button');b.className='instrument'+(s===symbol?' active':'');b.textContent=s;b.onclick=()=>{symbol=s;list();refresh()};el('symbols').append(b)})}let refreshGeneration = 0;
 async function refresh() {
   const generation = ++refreshGeneration;
   const requestedSymbol = symbol;
@@ -29,7 +29,7 @@ async function refresh() {
     el('logs').textContent = 'Логи недоступны';
   }
   try {
-    const rows = await api('/api/candles?' + selected + '&timeframe=' + encodeURIComponent(timeframe), LEGACY);
+    const rows = await api('/api/candles?' + selected + '&timeframe=' + encodeURIComponent(timeframe), GRID);
     if (generation !== refreshGeneration) return;
     draw(rows);
   } catch (error) {
@@ -54,10 +54,10 @@ async function refresh() {
     el('research').textContent = rows.length ? JSON.stringify(rows, null, 2) : 'Нет результатов';
   } catch {
     if (generation !== refreshGeneration) return;
-    el('research').textContent = 'Research DB недоступна';
+    el('research').textContent = 'Результаты Strattester недоступны (Grid)';
   }
 }
-el('paperrun').onclick=async()=>{const out=el('paperresult');out.textContent='Проверка офлайн-запроса...';try{const raw=el('paperinput').value;if(!raw||raw.length>262144)throw Error('Неверный размер запроса');const request=JSON.parse(raw);if(request.schema!=='terminan.paper.replay.v1')throw Error('Требуется terminan.paper.replay.v1');const response=await fetch('/api/paper/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request)});const result=await response.json();if(!response.ok)throw Error(result.error||'Офлайн-симуляция недоступна');out.textContent='OFFLINE / UNATTESTED · без торговых ордеров\\n'+JSON.stringify(result,null,2)}catch(err){out.textContent='OFFLINE недоступен: '+err.message}};el('search').oninput=list;el('refresh').onclick=refresh;el('tf').onchange=refresh;el('showlevels').onchange=refresh;(async()=>{try{el('status').textContent=JSON.stringify(await api('/api/status'),null,2);all=await api('/api/instruments',LEGACY);el('source').textContent=all.length?LEGACY+' · локальный список Strattester':'';if(!all.length)all=['BTCUSDT'];symbol=all[0];list();await refresh()}catch(e){el('error').textContent=e.message}})();
+el('paperrun').onclick=async()=>{const out=el('paperresult');out.textContent='Проверка офлайн-запроса...';try{const raw=el('paperinput').value;if(!raw||raw.length>262144)throw Error('Неверный размер запроса');const request=JSON.parse(raw);if(request.schema!=='terminan.paper.replay.v1')throw Error('Требуется terminan.paper.replay.v1');const response=await fetch('/api/paper/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request)});const result=await response.json();if(!response.ok)throw Error(result.error||'Офлайн-симуляция недоступна');out.textContent='OFFLINE / UNATTESTED · без торговых ордеров\\n'+JSON.stringify(result,null,2)}catch(err){out.textContent='OFFLINE недоступен: '+err.message}};el('search').oninput=list;el('refresh').onclick=refresh;el('tf').onchange=refresh;el('showlevels').onchange=refresh;(async()=>{try{el('status').textContent=JSON.stringify(await api('/api/status'),null,2);all=await api('/api/instruments',GRID);el('source').textContent=all.length?'Список инструментов Grid ('+GRID+')':'Grid не подключён';if(!all.length)all=['BTCUSDT'];symbol=all[0];list();await refresh()}catch(e){el('error').textContent=e.message}})();
 </script>
 <script>
 (() => {
@@ -78,23 +78,13 @@ el('paperrun').onclick=async()=>{const out=el('paperresult');out.textContent='П
       });
       if (!response.ok) throw new Error('Grid status request failed');
       const status = await response.json();
-      const valid = status?.api_version?.major === 1
-        && status.api_version.minor === 0
-        && status.producer === 'bybit-cluster-grid'
-        && status.market_data === 'UNAVAILABLE'
-        && status.candles === 'UNAVAILABLE'
-        && status.footprint === 'UNAVAILABLE'
-        && status.live_l2 === false
-        && status.execution_authority === false
-        && ['READ_ONLY', 'UNAVAILABLE'].includes(status.database);
-      if (!valid || status.connection !== 'CONNECTED_UNQUALIFIED') {
-        show('unavailable', 'Источник Grid недоступен. История Grid и поток L2 недоступны.');
-        return;
+      if (status.connection === 'CONNECTED') {
+        show('connected', 'Grid подключён: ' + status.instruments + ' инструментов. Поток L2 пока недоступен.');
+      } else if (status.connection === 'NOT_CONFIGURED') {
+        show('unavailable', 'Grid не настроен (TERMINAN_GRID_URL).');
+      } else {
+        show('unavailable', 'Источник Grid недоступен.');
       }
-      const database = status.database === 'READ_ONLY'
-        ? 'База доступна для чтения.' : 'База недоступна.';
-      show('unqualified', 'Grid подключён. Происхождение не подтверждено. '
-        + 'История Grid и поток L2 недоступны. ' + database);
     } catch {
       show('unavailable', 'Источник Grid недоступен. История Grid и поток L2 недоступны.');
     } finally {

@@ -1,196 +1,165 @@
-"""Read-only adapters; never mutate source databases."""
+"""Read-only client of Grid's /market/v1 API.
+
+Terminan opens no other module's database. Market data, fleet telemetry and
+Strattester research results all come from Grid over HTTP:
+
+- ``TERMINAN_GRID_URL``: Grid coordinator base URL, e.g. ``http://127.0.0.1:8000``.
+- ``TERMINAN_GRID_TOKEN``: Grid's shared token (sent as ``x-grid-token``).
+
+Without ``TERMINAN_GRID_URL`` every reader returns no data and the status
+says ``NOT_CONFIGURED``.
+"""
 import http.client
 import json
 import os
 import re
-import sqlite3
-from pathlib import Path
+from decimal import Decimal, InvalidOperation
+from urllib.parse import urlencode, urlsplit
 
 SYMBOL = re.compile(r"^[A-Z0-9]{2,30}$")
 TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d"}
+GRID_API = "grid.market.v1"
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+TIMEOUT_SECONDS = 5
+
+
+class GridUnavailable(Exception):
+    """Grid is not configured, unreachable or answered outside the contract."""
+
 
 def validate(symbol, timeframe="1m"):
-    if not SYMBOL.fullmatch(symbol) or timeframe not in TIMEFRAMES:
+    if not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol) or timeframe not in TIMEFRAMES:
         raise ValueError("invalid symbol or timeframe")
 
-def sqlite_ro(env):
-    path = os.environ.get(env)
-    if not path or not Path(path).is_file():
+
+def grid_endpoint():
+    """(scheme, host, port, base_path) from TERMINAN_GRID_URL, or None."""
+    raw = os.environ.get("TERMINAN_GRID_URL", "").strip()
+    if not raw:
         return None
-    return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    parts = urlsplit(raw)
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or parts.username or parts.password or parts.query or parts.fragment):
+        raise GridUnavailable("TERMINAN_GRID_URL must be http(s)://host[:port][/path]")
+    try:
+        port = parts.port
+    except ValueError:
+        raise GridUnavailable("invalid TERMINAN_GRID_URL port") from None
+    return parts.scheme, parts.hostname, port, parts.path.rstrip("/")
+
+
+def grid_get(path, **params):
+    """One GET to Grid's read API. No redirects, bounded size, strict JSON."""
+    endpoint = grid_endpoint()
+    if endpoint is None:
+        raise GridUnavailable("TERMINAN_GRID_URL not set")
+    scheme, host, port, base = endpoint
+    cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    conn = cls(host, port, timeout=TIMEOUT_SECONDS)
+    target = base + "/market/v1/" + path + ("?" + urlencode(params) if params else "")
+    try:
+        conn.request("GET", target, headers={
+            "Accept": "application/json", "Connection": "close",
+            "x-grid-token": os.environ.get("TERMINAN_GRID_TOKEN", "")})
+        response = conn.getresponse()
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if response.status != 200:
+            raise GridUnavailable(f"Grid answered HTTP {response.status}")
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise GridUnavailable("Grid response too large")
+        body = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+    except (OSError, http.client.HTTPException, UnicodeDecodeError, ValueError) as exc:
+        raise GridUnavailable(type(exc).__name__) from None
+    finally:
+        conn.close()
+    if type(body) is not dict or body.get("api") != GRID_API:
+        raise GridUnavailable("unexpected Grid API version")
+    return body
+
+
+def _reject_constant(_value):
+    raise ValueError("non-finite number in Grid response")
+
+
+def _list(body, key):
+    value = body.get(key)
+    if type(value) is not list:
+        raise GridUnavailable(f"Grid response has no {key} list")
+    return value
+
+
+def instruments():
+    if grid_endpoint() is None:
+        return []
+    rows = _list(grid_get("instruments"), "instruments")
+    return [r["symbol"] for r in rows if type(r) is dict and SYMBOL.fullmatch(str(r.get("symbol", "")))]
+
+
+def tick_size(symbol):
+    for r in _list(grid_get("instruments"), "instruments"):
+        if type(r) is dict and r.get("symbol") == symbol:
+            try:
+                value = Decimal(str(r.get("tick_size")))
+            except InvalidOperation:
+                return 0
+            return float(value) if value.is_finite() and value > 0 else 0
+    return 0
+
 
 def candles(symbol, timeframe="1m", limit=300):
     validate(symbol, timeframe)
+    if grid_endpoint() is None:
+        return []
     limit = max(1, min(int(limit), 1000))
-    con = sqlite_ro("TERMINAN_STRATTESTER_DB")
-    if con is None:
-        return []
-    try:
-        rows = con.execute("SELECT open_time,open,high,low,close,volume FROM candles WHERE symbol=? AND timeframe=? ORDER BY open_time DESC LIMIT ?", (symbol, timeframe, limit)).fetchall()
-        return [dict(zip(("t","o","h","l","c","v"), row)) for row in reversed(rows)]
-    finally:
-        con.close()
+    body = grid_get("candles", symbol=symbol, timeframe=timeframe, limit=limit)
+    return _list(body, "candles")
 
-def instruments():
-    con = sqlite_ro("TERMINAN_STRATTESTER_DB")
-    if con is None:
+
+def footprint(symbol, minutes=60):
+    """Footprint of the last ``minutes`` summed per price, highest price first."""
+    validate(symbol)
+    if grid_endpoint() is None:
         return []
-    try:
-        return [r[0] for r in con.execute("SELECT DISTINCT symbol FROM candles ORDER BY symbol LIMIT 2000")]
-    finally:
-        con.close()
+    minutes = max(1, min(int(minutes), 240))
+    levels = {}
+    for r in _list(grid_get("footprint", symbol=symbol, minutes=minutes), "rows"):
+        try:
+            price = Decimal(r["price"])
+            buy, sell = Decimal(r["buy_v"]), Decimal(r["sell_v"])
+        except (KeyError, TypeError, InvalidOperation):
+            continue
+        total = levels.setdefault(price, [Decimal(0), Decimal(0)])
+        total[0] += buy
+        total[1] += sell
+    return [{"price": str(p), "buy": str(b), "sell": str(s), "delta": str(b - s)}
+            for p, (b, s) in sorted(levels.items(), reverse=True)]
+
 
 def research(symbol, limit=50):
     validate(symbol)
-    con = sqlite_ro("TERMINAN_RESULTS_DB")
-    if con is None:
+    if grid_endpoint() is None:
         return []
-    try:
-        rows = con.execute("SELECT run_id,strategy_id,strategy_version,created_at,metrics FROM research_results WHERE symbol=? ORDER BY created_at DESC LIMIT ?", (symbol,max(1,min(int(limit),100)))).fetchall()
-        return [dict(run_id=r[0], strategy=r[1], version=r[2], created_at=r[3], metrics=json.loads(r[4])) for r in rows]
-    finally:
-        con.close()
+    body = grid_get("research", symbol=symbol, limit=max(1, min(int(limit), 200)))
+    return [dict(run_id=r.get("run_id"), strategy=r.get("strategy_id"),
+                 version=r.get("strategy_version"), created_at=r.get("created_at"),
+                 metrics=r.get("metrics"))
+            for r in _list(body, "results") if type(r) is dict]
 
-def grid_query(sql, params):
-    dsn = os.environ.get("TERMINAN_GRID_DSN")
-    if not dsn:
+
+def nodes():
+    if grid_endpoint() is None:
         return []
-    import psycopg
-    with psycopg.connect(dsn, connect_timeout=3, options="-c default_transaction_read_only=on -c statement_timeout=3000") as con:
-        with con.cursor() as cur:
-            cur.execute(sql, params)
-            return cur.fetchall()
-
-def _grid_market_rows(dataset, symbol, limit):
-    """Consume the existing Grid v1 loopback market endpoint, never SQL directly.
-
-    The current Grid endpoint has no source-qualified dataset. Reject every
-    unqualified/nonempty response; do not turn archived rows into live evidence.
-    An authenticated Unified Gateway and qualified Grid receipt are required
-    before enabling actual strategy/chart data.
-    """
-    validate(symbol)
-    count = max(1, min(int(limit), 1000))
-    port_text = os.environ.get("TERMINAN_GRID_API_PORT", "")
-    if not re.fullmatch(r"[1-9][0-9]{0,4}", port_text):
-        return []
-    port = int(port_text)
-    if port > 65535:
-        return []
-    try:
-        envelope = _grid_internal_get(
-            port, f"/internal/v1/{dataset}?symbol={symbol}&limit={count}"
-        )
-        if (type(envelope) is not dict
-                or envelope.get("api_version") != {"major": 1, "minor": 0}
-                or envelope.get("producer") != "bybit-cluster-grid"
-                or envelope.get("read_only") is not True
-                or envelope.get("status") != "UNAVAILABLE"
-                or envelope.get("reason") != "SOURCE_PROVENANCE_UNAVAILABLE"
-                or envelope.get("rows") != []
-                or envelope.get("limit") != count
-                or envelope.get("symbol") != symbol
-                or envelope.get("timeframe") != "1m"):
-            raise ValueError("unqualified Grid market response")
-    except Exception:
-        # Fail closed without exposing remote errors, internal paths or DSNs.
-        return []
-    return []
-
-
-def grid_candles(symbol, limit=300):
-    return _grid_market_rows("candles", symbol, limit)
-
-
-def footprint(symbol, limit=500):
-    return _grid_market_rows("footprint", symbol, limit)
-
-# Grid owns all exchange connectivity. This bounded probe consumes ONLY the
-# existing Grid public-data capability API on the same host; it never retrieves
-# exchange data, DB credentials, or grants strategy execution authority.
-_GRID_CAPS_PATH = "/internal/v1/capabilities"
-_GRID_HEALTH_PATH = "/internal/v1/health"
-_GRID_MAX_JSON = 16384
-
-
-def _grid_internal_get(port, path):
-    """One direct loopback GET; no DNS, redirects, proxy, credentials or writes."""
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-    try:
-        conn.request("GET", path, headers={"Accept": "application/json",
-                                           "Connection": "close"})
-        response = conn.getresponse()
-        if response.status != 200:
-            raise ValueError("grid gateway unavailable")
-        if response.getheader("Content-Encoding"):
-            raise ValueError("grid compressed response unsupported")
-        media_type = (response.getheader("Content-Type") or "").split(";", 1)[0]
-        if media_type.strip().lower() != "application/json":
-            raise ValueError("grid content type mismatch")
-        raw = response.read(_GRID_MAX_JSON + 1)
-        if len(raw) > _GRID_MAX_JSON:
-            raise ValueError("grid response size exceeded")
-        return json.loads(raw.decode("utf-8"),
-                          parse_constant=lambda _value: (_ for _ in ()).throw(
-                              ValueError("nonfinite grid response")))
-    finally:
-        conn.close()
+    return [r for r in _list(grid_get("nodes"), "nodes") if type(r) is dict]
 
 
 def grid_source_status():
-    """Conservative status for the existing Grid v1 internal read API.
-
-    Database reachability is not market provenance. Never promote legacy
-    unqualified candles/footprints to LIVE or strategy-ready market data.
-    The single source authority is Grid; remote/LAN access must be mediated
-    later by an authenticated Unified Gateway.
-    """
-    unavailable = {
-        "api_version": {"major": 1, "minor": 0},
-        "producer": "bybit-cluster-grid",
-        "connection": "UNAVAILABLE",
-        "market_data": "UNAVAILABLE",
-        "database": "UNAVAILABLE",
-        "candles": "UNAVAILABLE",
-        "footprint": "UNAVAILABLE",
-        "live_l2": False,
-        "execution_authority": False,
-    }
-    raw_port = os.environ.get("TERMINAN_GRID_API_PORT")
-    if raw_port is None:
-        return unavailable
-    # Strict literal port. No URLs or addresses from environment, so SSRF,
-    # proxy inheritance and DNS rebinding cannot redirect the request.
-    if not re.fullmatch(r"[1-9][0-9]{0,4}", raw_port):
-        return unavailable
-    port = int(raw_port)
-    if port > 65535:
-        return unavailable
+    """Whether Grid's read API answers. Never leaks URLs, tokens or errors."""
+    status = {"producer": "bybit-cluster-grid", "api": GRID_API,
+              "live_l2": False, "execution_authority": False}
     try:
-        caps = _grid_internal_get(port, _GRID_CAPS_PATH)
-        health = _grid_internal_get(port, _GRID_HEALTH_PATH)
-        for envelope in (caps, health):
-            if (type(envelope) is not dict or
-                envelope.get("api_version") != {"major": 1, "minor": 0} or
-                envelope.get("producer") != "bybit-cluster-grid" or
-                envelope.get("read_only") is not True or
-                envelope.get("status") != "UNAVAILABLE"):
-                raise ValueError("unqualified grid gateway contract")
-        capabilities = caps.get("capabilities")
-        if (type(capabilities) is not dict or
-            capabilities.get("candles") != "UNAVAILABLE" or
-            capabilities.get("footprint") != "UNAVAILABLE" or
-            capabilities.get("live_l2") is not False):
-            raise ValueError("unexpected grid capabilities")
-        db = health.get("database")
-        if db not in ("READ_ONLY", "UNAVAILABLE"):
-            raise ValueError("invalid grid database status")
-        return {
-            **unavailable,
-            "connection": "CONNECTED_UNQUALIFIED",
-            "database": db,
-        }
-    except Exception:
-        # This UI is read-only: do not leak exception text, configured ports,
-        # credentials or internal source paths in an API response.
-        return unavailable
+        if grid_endpoint() is None:
+            return {**status, "connection": "NOT_CONFIGURED", "instruments": 0}
+        count = len(instruments())
+    except GridUnavailable:
+        return {**status, "connection": "UNAVAILABLE", "instruments": 0}
+    return {**status, "connection": "CONNECTED", "instruments": count}

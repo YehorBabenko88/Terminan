@@ -1,359 +1,214 @@
+"""Terminan reads market data, fleet nodes and research results only from Grid's API."""
+import ast
 import http.client
 import json
 import os
-import sqlite3
-import tempfile
 import threading
 import unittest
-from contextlib import closing
-from http.server import ThreadingHTTPServer
+from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
+
 from terminan import data
 
-class AdapterTests(unittest.TestCase):
-    def test_invalid_symbol(self):
-        with self.assertRaises(ValueError): data.candles('BTC;DROP')
-    def test_missing_sources(self):
-        old=os.environ.pop('TERMINAN_STRATTESTER_DB',None)
-        try: self.assertEqual(data.instruments(),[])
+HOUR = 3_600_000
+
+
+class FakeGrid:
+    """Minimal stand-in for Grid's /market/v1 read API."""
+
+    def __init__(self):
+        self.requests = []
+        self.api = "grid.market.v1"
+        self.status = 200
+        self.oversize = False
+        self.candles = {
+            "1m": [{"t": 0, "o": "10", "h": "12", "l": "9", "c": "11", "v": "5", "poc": "10",
+                    "minutes": 1, "complete": True}],
+            "1h": [{"t": 0, "h": "100", "l": "90", "complete": True},
+                   {"t": HOUR, "h": "99", "l": "91", "complete": True},
+                   {"t": 2 * HOUR, "h": "120", "l": "80", "complete": False}],
+        }
+
+    def body(self, path, query):
+        if path == "instruments":
+            return {"instruments": [{"symbol": "BTCUSDT", "status": "Trading", "tick_size": "0.1"},
+                                    {"symbol": "bad symbol"}]}
+        if path == "candles":
+            return {"candles": self.candles.get(query["timeframe"][0], [])}
+        if path == "footprint":
+            return {"rows": [{"price": "10", "buy_v": "1", "sell_v": "2"},
+                             {"price": "11", "buy_v": "3", "sell_v": "0"},
+                             {"price": "10", "buy_v": "4", "sell_v": "1"}]}
+        if path == "research":
+            return {"results": [{"run_id": "r1", "strategy_id": "s", "strategy_version": "1",
+                                 "created_at": 1.0, "metrics": {"sharpe": 1.5}}]}
+        if path == "nodes":
+            return {"nodes": [{"node_id": "n1", "hostname": "h", "last_seen": "2026-01-01T00:00:00+00:00",
+                               "cpu_pct": 1.5, "ram_pct": 2.0, "disk_free_bytes": 10,
+                               "assigned_symbols": 3}]}
+        return None
+
+    @contextmanager
+    def serve(self, token="secret"):
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                url = urlsplit(self.path)
+                fake.requests.append((url.path, self.headers.get("x-grid-token")))
+                payload = fake.body(url.path.removeprefix("/market/v1/"), parse_qs(url.query))
+                if payload is None:
+                    self.send_response(404); self.end_headers(); return
+                raw = json.dumps({"api": fake.api, **payload}).encode()
+                if fake.oversize:
+                    raw = b" " * (data.MAX_RESPONSE_BYTES + 10) + raw
+                self.send_response(fake.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        env = {"TERMINAN_GRID_URL": f"http://127.0.0.1:{server.server_port}",
+               "TERMINAN_GRID_TOKEN": token}
+        try:
+            with mock.patch.dict(os.environ, env):
+                yield
         finally:
-            if old is not None: os.environ['TERMINAN_STRATTESTER_DB']=old
-    def test_readonly_candles(self):
-        with tempfile.TemporaryDirectory() as d:
-            p=os.path.join(d,'market.db');c=sqlite3.connect(p)
-            c.execute('CREATE TABLE candles(symbol TEXT,timeframe TEXT,open_time INTEGER,open REAL,high REAL,low REAL,close REAL,volume REAL)')
-            c.execute('INSERT INTO candles VALUES(?,?,?,?,?,?,?,?)',('BTCUSDT','1m',123,1,3,1,2,4));c.commit();c.close()
-            old=os.environ.get('TERMINAN_STRATTESTER_DB');os.environ['TERMINAN_STRATTESTER_DB']=p
-            try:
-                self.assertEqual(data.instruments(),['BTCUSDT'])
-                self.assertEqual(data.candles('BTCUSDT')[0]['c'],2)
-                self.check_legacy_http_marker(Path(p))
-            finally:
-                if old is None:os.environ.pop('TERMINAN_STRATTESTER_DB',None)
-                else:os.environ['TERMINAN_STRATTESTER_DB']=old
-
-    def check_legacy_http_marker(self, path):
-        from terminan.server import Handler
-
-        original = path.read_bytes()
-        with (
-            mock.patch.object(Handler, "log_message"),
-            ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
-        ):
-            worker = threading.Thread(target=server.serve_forever)
-            worker.start()
-            try:
-                for route in ("/api/instruments", "/api/candles?symbol=BTCUSDT"):
-                    with closing(http.client.HTTPConnection(
-                        "127.0.0.1", server.server_port, timeout=5
-                    )) as client:
-                        client.request("GET", route)
-                        with client.getresponse() as response:
-                            self.assertEqual(response.status, 200)
-                            self.assertEqual(response.getheader("X-Terminan-Data-Status"),
-                                             "OFFLINE_LEGACY_UNVERIFIED")
-                            self.assertTrue(json.load(response))
-            finally:
-                server.shutdown()
-                worker.join()
-        self.assertEqual(path.read_bytes(), original)
-        self.assertEqual(list(path.parent.glob("market.db*")), [path])
-if __name__=='__main__':unittest.main()
+            server.shutdown()
+            server.server_close()
+            worker.join()
 
 
-class GridReadOnlyGatewayTests(unittest.TestCase):
-    """Current Grid v1 reports UNAVAILABLE even with PostgreSQL read-only."""
+@contextmanager
+def terminan_server():
+    from terminan.server import Handler
+    with mock.patch.object(Handler, "log_message"), ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            def get(route):
+                with closing(http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)) as c:
+                    c.request("GET", route)
+                    with c.getresponse() as r:
+                        return r.status, dict(r.getheaders()), json.load(r)
+            yield get
+        finally:
+            server.shutdown()
+            worker.join()
 
-    @staticmethod
-    def caps():
-        return {
-            "api_version": {"major": 1, "minor": 0},
-            "producer": "bybit-cluster-grid", "read_only": True,
-            "status": "UNAVAILABLE", "reason": "SOURCE_PROVENANCE_UNAVAILABLE",
-            "capabilities": {
-                "candles": "UNAVAILABLE", "footprint": "UNAVAILABLE",
-                "live_l2": False,
-            },
-        }
 
-    @classmethod
-    def health(cls):
-        return {**cls.caps(), "database": "READ_ONLY"}
+class GridClientTests(unittest.TestCase):
+    def test_invalid_symbol(self):
+        with self.assertRaises(ValueError):
+            data.candles("BTC;DROP")
 
-    @staticmethod
-    def connection_factory(payloads, requests):
-        class Response:
-            def __init__(self, payload):
-                self.payload = payload
-                self.status = payload.get("_status", 200)
-            def getheader(self, name):
-                if name == "Content-Type":
-                    return self.payload.get("_type", "application/json")
-                if name == "Content-Encoding":
-                    return self.payload.get("_encoding")
-                return None
-            def read(self, n=-1):
-                data = self.payload.get("_raw")
-                if data is None:
-                    data = json.dumps({
-                        k: v for k, v in self.payload.items()
-                        if not k.startswith("_")
-                    }).encode()
-                return data[:n]
+    def test_not_configured_returns_nothing_without_network(self):
+        with mock.patch.dict(os.environ, {"TERMINAN_GRID_URL": ""}), \
+                mock.patch("terminan.data.http.client.HTTPConnection") as conn:
+            self.assertEqual(data.instruments(), [])
+            self.assertEqual(data.candles("BTCUSDT"), [])
+            self.assertEqual(data.research("BTCUSDT"), [])
+            self.assertEqual(data.nodes(), [])
+            self.assertEqual(data.grid_source_status()["connection"], "NOT_CONFIGURED")
+        conn.assert_not_called()
 
-        class Connection:
-            def __init__(self, host, port, timeout):
-                requests.append(("connect", host, port, timeout))
-            def request(self, method, path, headers):
-                requests.append(("request", method, path, headers))
-            def getresponse(self):
-                return Response(payloads.pop(0))
-            def close(self):
-                requests.append(("close",))
-        return Connection
+    def test_reads_every_dataset_from_grid_with_token(self):
+        grid = FakeGrid()
+        with grid.serve():
+            self.assertEqual(data.instruments(), ["BTCUSDT"])
+            self.assertEqual(data.tick_size("BTCUSDT"), 0.1)
+            self.assertEqual(data.candles("BTCUSDT")[0]["poc"], "10")
+            self.assertEqual(data.research("BTCUSDT")[0]["metrics"], {"sharpe": 1.5})
+            self.assertEqual(data.nodes()[0]["node_id"], "n1")
+            self.assertEqual(data.grid_source_status(),
+                             {"producer": "bybit-cluster-grid", "api": "grid.market.v1",
+                              "live_l2": False, "execution_authority": False,
+                              "connection": "CONNECTED", "instruments": 1})
+        self.assertTrue(grid.requests)
+        self.assertTrue(all(token == "secret" for _, token in grid.requests))
 
-    def test_unconfigured_is_disconnected_and_never_connects(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            with mock.patch("terminan.data.http.client.HTTPConnection") as opening:
-                result = data.grid_source_status()
-        opening.assert_not_called()
-        self.assertEqual(result["connection"], "UNAVAILABLE")
-        self.assertEqual(result["market_data"], "UNAVAILABLE")
-        self.assertFalse(result["execution_authority"])
+    def test_footprint_is_summed_per_price_highest_first(self):
+        with FakeGrid().serve():
+            self.assertEqual(data.footprint("BTCUSDT"), [
+                {"price": "11", "buy": "3", "sell": "0", "delta": "3"},
+                {"price": "10", "buy": "5", "sell": "3", "delta": "2"}])
 
-    def test_existing_grid_capabilities_are_not_misreported_as_live(self):
-        calls, payloads = [], [self.caps(), self.health()]
-        with mock.patch.dict(os.environ, {"TERMINAN_GRID_API_PORT": "18766"}):
-            with mock.patch("terminan.data.http.client.HTTPConnection",
-                            self.connection_factory(payloads, calls)):
-                result = data.grid_source_status()
-        self.assertEqual(result["connection"], "CONNECTED_UNQUALIFIED")
-        self.assertEqual(result["database"], "READ_ONLY")
-        self.assertEqual(result["market_data"], "UNAVAILABLE")
-        self.assertEqual(result["candles"], "UNAVAILABLE")
-        self.assertFalse(result["live_l2"])
-        self.assertFalse(result["execution_authority"])
-        self.assertEqual([c[2] for c in calls if c[0] == "request"],
-                         ["/internal/v1/capabilities", "/internal/v1/health"])
-        self.assertEqual([c[1] for c in calls if c[0] == "connect"],
-                         ["127.0.0.1", "127.0.0.1"])
-        self.assertTrue(all(c[1] == "GET" for c in calls if c[0] == "request"))
-        self.assertTrue(all("Authorization" not in c[3] for c in calls if c[0] == "request"))
-        self.assertEqual(len([c for c in calls if c[0] == "close"]), 2)
+    def test_contract_violations_fail_closed_without_leaking(self):
+        for setup in (lambda g: setattr(g, "api", "other.v9"),
+                      lambda g: setattr(g, "status", 401),
+                      lambda g: setattr(g, "oversize", True)):
+            grid = FakeGrid()
+            setup(grid)
+            with grid.serve(token="never-print-me"):
+                with self.assertRaises(data.GridUnavailable):
+                    data.candles("BTCUSDT")
+                status = data.grid_source_status()
+            self.assertEqual(status["connection"], "UNAVAILABLE")
+            self.assertNotIn("never-print-me", json.dumps(status))
 
-    def test_version_or_producer_mismatch_fails_closed(self):
-        for change in ({"producer": "other-source"},
-                       {"api_version": {"major": 2, "minor": 0}},
-                       {"read_only": False}, {"status": "LIVE"}):
-            with self.subTest(change=change):
-                calls = []
-                with mock.patch.dict(os.environ, {"TERMINAN_GRID_API_PORT": "18766"}):
-                    with mock.patch("terminan.data.http.client.HTTPConnection",
-                                    self.connection_factory([{**self.caps(), **change}], calls)):
-                        result = data.grid_source_status()
-                self.assertEqual(result["connection"], "UNAVAILABLE")
-                self.assertEqual(result["database"], "UNAVAILABLE")
-                self.assertFalse(result["execution_authority"])
-
-    def test_untrusted_capability_and_wrong_database_fail_closed(self):
-        for change in ({"candles": "LIVE"}, {"live_l2": True}):
-            with self.subTest(change=change):
-                caps = self.caps()
-                caps["capabilities"].update(change)
-                calls = []
-                with mock.patch.dict(os.environ, {"TERMINAN_GRID_API_PORT": "18766"}):
-                    with mock.patch("terminan.data.http.client.HTTPConnection",
-                                    self.connection_factory([caps, self.health()], calls)):
-                        self.assertEqual(data.grid_source_status()["connection"], "UNAVAILABLE")
-        bad_health = {**self.health(), "database": "READ_WRITE"}
-        with mock.patch.dict(os.environ, {"TERMINAN_GRID_API_PORT": "18766"}):
-            with mock.patch("terminan.data.http.client.HTTPConnection",
-                            self.connection_factory([self.caps(), bad_health], [])):
+    def test_bad_url_is_rejected_without_network(self):
+        for url in ("ftp://grid", "http://user:pw@grid", "http://grid:99999", "http://grid/?q=1"):
+            with mock.patch.dict(os.environ, {"TERMINAN_GRID_URL": url}), \
+                    mock.patch("terminan.data.http.client.HTTPConnection") as conn:
+                with self.assertRaises(data.GridUnavailable):
+                    data.candles("BTCUSDT")
                 self.assertEqual(data.grid_source_status()["connection"], "UNAVAILABLE")
+            conn.assert_not_called()
 
-    def test_no_redirect_compression_or_unbounded_payload(self):
-        for sample in (
-            {"_status": 302},
-            {"_encoding": "gzip"},
-            {"_type": "text/html"},
-            {"_raw": b"x" * (data._GRID_MAX_JSON + 1)},
-            {"_raw": b'{"api_version":NaN}'},
-        ):
-            with self.subTest(sample=tuple(sample)):
-                with mock.patch.dict(os.environ, {"TERMINAN_GRID_API_PORT": "18766"}):
-                    with mock.patch("terminan.data.http.client.HTTPConnection",
-                                    self.connection_factory([sample], [])):
-                        result = data.grid_source_status()
-                self.assertEqual(result["connection"], "UNAVAILABLE")
+    def test_unreachable_grid_is_unavailable(self):
+        with mock.patch.dict(os.environ, {"TERMINAN_GRID_URL": "http://127.0.0.1:9"}):
+            with self.assertRaises(data.GridUnavailable):
+                data.instruments()
 
-    def test_invalid_port_is_rejected_without_network(self):
-        for port in ("http://127.0.0.1:18766", "0", "65536", "-1", "80/path",
-                     "00123", "localhost:80", " 18766", "18766 "):
-            with self.subTest(port=port):
-                with mock.patch.dict(os.environ, {"TERMINAN_GRID_API_PORT": port}):
-                    with mock.patch("terminan.data.http.client.HTTPConnection") as opening:
-                        self.assertEqual(data.grid_source_status()["connection"], "UNAVAILABLE")
-                    opening.assert_not_called()
-
-    def test_connection_exception_redacted(self):
-        with mock.patch.dict(os.environ, {"TERMINAN_GRID_API_PORT": "18766"}):
-            with mock.patch("terminan.data.http.client.HTTPConnection",
-                            side_effect=RuntimeError("token=never-print-me")):
-                result = data.grid_source_status()
-        self.assertNotIn("never-print-me", str(result))
-        self.assertEqual(result["connection"], "UNAVAILABLE")
-
-    def test_status_http_routes_are_bounded_and_read_only(self):
-        from http.server import ThreadingHTTPServer
-        from terminan.server import Handler
-
-        fixed = {
-            "api_version": {"major": 1, "minor": 0},
-            "producer": "bybit-cluster-grid",
-            "connection": "CONNECTED_UNQUALIFIED",
-            "market_data": "UNAVAILABLE",
-            "database": "READ_ONLY",
-            "candles": "UNAVAILABLE",
-            "footprint": "UNAVAILABLE",
-            "live_l2": False,
-            "execution_authority": False,
-        }
-        with mock.patch("terminan.data.grid_source_status", return_value=fixed):
-            with mock.patch.object(Handler, "log_message", return_value=None):
-                server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-                server.daemon_threads = True
-                worker = threading.Thread(target=server.serve_forever, daemon=True)
-                worker.start()
-                try:
-                    for route in ("/api/grid/source", "/api/status"):
-                        conn = http.client.HTTPConnection(
-                            "127.0.0.1", server.server_port, timeout=3
-                        )
-                        try:
-                            conn.request("GET", route)
-                            resp = conn.getresponse()
-                            self.assertEqual(resp.status, 200)
-                            self.assertEqual(resp.getheader("Cache-Control"), "no-store")
-                            result = json.loads(resp.read())
-                        finally:
-                            conn.close()
-                        source = result if route == "/api/grid/source" else result["grid_source"]
-                        self.assertEqual(source["market_data"], "UNAVAILABLE")
-                        self.assertFalse(source["execution_authority"])
-                        self.assertFalse(source["live_l2"])
-                finally:
-                    server.shutdown()
-                    server.server_close()
-                    worker.join(timeout=3)
-                    self.assertFalse(worker.is_alive())
+    def test_data_layer_opens_no_database(self):
+        tree = ast.parse(Path(data.__file__).read_text(encoding="utf-8"))
+        imported = {alias.name.split(".")[0] for node in ast.walk(tree)
+                    if isinstance(node, (ast.Import, ast.ImportFrom))
+                    for alias in getattr(node, "names", [])}
+        imported |= {node.module.split(".")[0] for node in ast.walk(tree)
+                     if isinstance(node, ast.ImportFrom) and node.module}
+        self.assertFalse(imported & {"sqlite3", "psycopg", "psycopg2", "asyncpg"})
 
 
-class GridMarketConsumerCutoverTests(unittest.TestCase):
-    """Real Terminan runtime routes use Grid's source-owner API, never SQL."""
+class HttpRouteTests(unittest.TestCase):
+    def test_routes_serve_grid_data(self):
+        with FakeGrid().serve(), terminan_server() as get:
+            status, headers, body = get("/api/candles?symbol=BTCUSDT&timeframe=1m")
+            self.assertEqual((status, headers["X-Terminan-Data-Status"]), (200, "grid.market.v1"))
+            self.assertEqual(body[0]["c"], "11")
+            self.assertEqual(get("/api/instruments")[2], ["BTCUSDT"])
+            self.assertEqual(get("/api/research?symbol=BTCUSDT")[2][0]["run_id"], "r1")
+            self.assertEqual(get("/api/status")[2]["grid_source"]["connection"], "CONNECTED")
+            monitor = get("/api/monitor")[2]
+            self.assertEqual((monitor["total"], monitor["nodes"][0]["assigned_symbols"]), (1, 3))
 
-    @staticmethod
-    def unavailable(dataset, symbol, count):
-        return {
-            "api_version": {"major": 1, "minor": 0},
-            "producer": "bybit-cluster-grid",
-            "read_only": True,
-            "status": "UNAVAILABLE",
-            "reason": "SOURCE_PROVENANCE_UNAVAILABLE",
-            "rows": [],
-            "limit": count,
-            "symbol": symbol,
-            "timeframe": "1m",
-        }
+    def test_levels_are_computed_by_math_from_closed_grid_candles(self):
+        with FakeGrid().serve(), terminan_server() as get:
+            status, _, levels = get("/api/levels?symbol=BTCUSDT")
+        self.assertEqual(status, 200)
+        # The open 3rd candle (h=120, l=80) is excluded, so the first hour's
+        # high (100) and low (90) survive the second hour (99/91).
+        prices = {(lv["timeframe"], lv["side"], lv["price"]) for lv in levels}
+        self.assertEqual(prices, {("1h", "high", 100.0), ("1h", "low", 90.0),
+                                  ("1h", "high", 99.0), ("1h", "low", 91.0)})
 
-    def test_both_market_views_call_grid_v1_not_direct_postgres(self):
-        for dataset, caller, count in (
-            ("candles", data.grid_candles, 300),
-            ("footprint", data.footprint, 500),
-        ):
-            with self.subTest(dataset=dataset):
-                seen = []
-                def grid_get(port, path):
-                    seen.append((port, path))
-                    return self.unavailable(dataset, "BTCUSDT", count)
-                with mock.patch.dict(os.environ, {"TERMINAN_GRID_API_PORT": "18766"}):
-                    with mock.patch("terminan.data._grid_internal_get", side_effect=grid_get):
-                        with mock.patch("terminan.data.grid_query",
-                                        side_effect=AssertionError("direct SQL forbidden")):
-                            self.assertEqual(caller("BTCUSDT"), [])
-                self.assertEqual(seen, [
-                    (18766, f"/internal/v1/{dataset}?symbol=BTCUSDT&limit={count}")
-                ])
+    def test_grid_down_is_503_without_details(self):
+        grid = FakeGrid()
+        grid.status = 500
+        with grid.serve(), terminan_server() as get:
+            for route in ("/api/candles?symbol=BTCUSDT", "/api/levels?symbol=BTCUSDT"):
+                self.assertEqual(get(route)[0::2], (503, {"error": "Grid unavailable"}))
+            self.assertEqual(get("/api/status")[2]["grid_source"]["connection"], "UNAVAILABLE")
 
-    def test_never_accepts_unattested_or_injected_market_rows(self):
-        for dataset, caller, count in (
-            ("candles", data.grid_candles, 300),
-            ("footprint", data.footprint, 500),
-        ):
-            good = self.unavailable(dataset, "BTCUSDT", count)
-            for change in (
-                {"rows": [{"t": 123, "price": "1"}]},
-                {"status": "QUALIFIED"},
-                {"reason": "unreviewed-provider"},
-                {"read_only": False},
-                {"producer": "meta_analyse"},
-                {"limit": count + 1},
-                {"api_version": {"major": 2, "minor": 0}},
-            ):
-                with self.subTest(dataset=dataset, change=change):
-                    with mock.patch.dict(os.environ, {"TERMINAN_GRID_API_PORT": "18766"}):
-                        with mock.patch("terminan.data._grid_internal_get",
-                                        return_value={**good, **change}):
-                            self.assertEqual(caller("BTCUSDT"), [])
 
-    def test_offline_and_invalid_port_never_revert_to_sql(self):
-        for raw in (None, "65536", "http://bad", "00123"):
-            with self.subTest(port=raw):
-                env = {} if raw is None else {"TERMINAN_GRID_API_PORT": raw}
-                with mock.patch.dict(os.environ, env, clear=True):
-                    with mock.patch("terminan.data._grid_internal_get",
-                                    side_effect=AssertionError("no grid request")):
-                        with mock.patch("terminan.data.grid_query",
-                                        side_effect=AssertionError("no DB fallback")):
-                            self.assertEqual(data.grid_candles("BTCUSDT"), [])
-                            self.assertEqual(data.footprint("BTCUSDT"), [])
-
-    def test_public_http_grid_views_use_switched_consumer(self):
-        from http.server import ThreadingHTTPServer
-        from terminan.server import Handler
-        paths = []
-        def grid_get(port, path):
-            paths.append(path)
-            dataset = "candles" if "/candles?" in path else "footprint"
-            count = 300 if dataset == "candles" else 500
-            return self.unavailable(dataset, "BTCUSDT", count)
-        with mock.patch.dict(os.environ, {"TERMINAN_GRID_API_PORT": "18766"}):
-            with mock.patch("terminan.data._grid_internal_get", side_effect=grid_get):
-                with mock.patch("terminan.data.grid_query",
-                                side_effect=AssertionError("no direct market SQL")):
-                    with mock.patch.object(Handler, "log_message", return_value=None):
-                        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-                        server.daemon_threads = True
-                        worker = threading.Thread(target=server.serve_forever, daemon=True)
-                        worker.start()
-                        try:
-                            for endpoint in ("/api/grid/candles", "/api/grid/footprint"):
-                                conn = http.client.HTTPConnection(
-                                    "127.0.0.1", server.server_port, timeout=3
-                                )
-                                try:
-                                    conn.request("GET", endpoint + "?symbol=BTCUSDT")
-                                    response = conn.getresponse()
-                                    self.assertEqual(response.status, 200)
-                                    self.assertEqual(json.loads(response.read()), [])
-                                finally:
-                                    conn.close()
-                        finally:
-                            server.shutdown()
-                            server.server_close()
-                            worker.join(timeout=3)
-                            self.assertFalse(worker.is_alive())
-        self.assertEqual(len(paths), 2)
-        self.assertIn("/internal/v1/candles?symbol=BTCUSDT&limit=300", paths)
-        self.assertIn("/internal/v1/footprint?symbol=BTCUSDT&limit=500", paths)
-
+if __name__ == "__main__":
+    unittest.main()

@@ -285,7 +285,7 @@ os._exit(42)
         for required in ('id="grid-quality"', 'id="grid-check"',
                          "/api/grid/source", "/api/paper/replay"):
             self.assertIn(required, html)
-        self.assertIn("Происхождение не подтверждено", html)
+        self.assertIn("TERMINAN_GRID_URL", html)
         self.assertNotIn("submitOrder(", html)
         self.assertNotIn("createOrder(", html)
         self.assertEqual(len(replay_paper(

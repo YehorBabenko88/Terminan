@@ -30,8 +30,9 @@ class LevelTests(unittest.TestCase):
     def test_invalid(self):
         with self.assertRaises(ValueError): untouched_levels([], '1m', 0)
 
-    def test_http_levels_does_not_read_unqualified_legacy_candles(self):
-        with patch("terminan.server.data.candles") as legacy, \
+    def test_http_levels_without_grid_returns_no_levels(self):
+        with patch.dict("os.environ", {"TERMINAN_GRID_URL": ""}), \
+                patch("terminan.server.data.candles") as candles, \
                 patch.object(Handler, "log_message"), \
                 ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             worker = Thread(target=server.serve_forever)
@@ -40,12 +41,12 @@ class LevelTests(unittest.TestCase):
                 with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=5)) as client:
                     client.request("GET", "/api/levels?symbol=BTCUSDT")
                     with client.getresponse() as response:
-                        self.assertEqual(response.status, 503)
-                        self.assertEqual(json.load(response), {"error": "source unavailable"})
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(json.load(response), [])
             finally:
                 server.shutdown()
                 worker.join()
-        legacy.assert_not_called()
+        candles.assert_not_called()
 
     def test_pinned_grid_rollup_projects_to_math_levels(self):
         hour = 3_600_000
