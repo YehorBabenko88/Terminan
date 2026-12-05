@@ -7,7 +7,7 @@ import tempfile
 
 def test_dependency_lock_survives_real_autocrlf_checkout():
     root=Path(__file__).resolve().parents[1]
-    expected=subprocess.check_output(['git','--no-replace-objects','-C',str(root),'cat-file','blob','HEAD:requirements.lock'])
+    expected=subprocess.check_output(['git','--no-replace-objects','-C',str(root),'cat-file','blob','HEAD:./requirements.lock'])
     with tempfile.TemporaryDirectory(prefix='mission3-meta-autocrlf-') as temp:
         repo=Path(temp)
         def git(*args):return subprocess.check_output(['git','-c','core.hooksPath='+os.devnull,'-C',str(repo),*args],stderr=subprocess.PIPE)

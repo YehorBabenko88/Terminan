@@ -38,7 +38,7 @@ def pytest_collection_modifyitems(session,config,items):
         pairs.append((item,coverage.identity('.'.join(names[:-1]),item.name)))
         if relative not in files:
             tested=Path(item.path).read_bytes().replace(b'\r\n',b'\n')
-            try:committed=_git('show','HEAD:'+relative).replace(b'\r\n',b'\n')
+            try:committed=_git('show','HEAD:./'+relative).replace(b'\r\n',b'\n')
             except subprocess.CalledProcessError:committed=None
             source_bound=source_bound and committed==tested and not Path(item.path).is_symlink()
             files[relative]=hashlib.sha256(tested).hexdigest()

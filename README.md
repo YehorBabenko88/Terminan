@@ -139,3 +139,13 @@ field on replay is rejected, rather than replaying a partial state.
 The existing Grid-only v1 instrument/history API and Unified Gateway still
 require authenticated, version-pinned real-source acceptance before paper
 history/live consumers are enabled. No real orders are supported.
+
+## Meta Analyse (absorbed)
+
+The MetaScalp market-analytics and paper-simulation companion formerly in
+`YehorBabenko88/meta_analyse` now lives in [`meta/`](meta/) with its full Git
+history. It still installs as the `meta-analyse` package
+(`pip install -e ./meta`), uses the paper engine from `terminan/paper.py` in this
+repository, and takes its numerical kernels from the Math repository
+(`unified-math-kernels`). CI: `.github/workflows/meta.yml`.
+Meta stays experimental and never routes real orders.
