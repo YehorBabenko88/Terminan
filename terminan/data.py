@@ -1,6 +1,14 @@
-"""Grid-owned legacy display consumer. Math producer is not yet bound."""
+"""Grid-owned legacy display consumer; owner levels via the Math versioned compute API.
+
+Math research reports remain unbound. Levels are computed only by the Math SDK
+(market_compute_api.compute_batch, schema math.market.compute.v1, operation
+untouched_decimal_levels) over CLOSED Grid v1 legacy 1m candles. Terminan does no
+level computation itself (meta_analyse core.untouched_levels moved to Math).
+"""
+import hashlib
 import json
 import re
+import time
 from urllib.parse import urlencode
 from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
 
@@ -69,9 +77,71 @@ def research(symbol, limit=50):
     validate(symbol)
     raise SourceUnavailable("Math report producer not bound")
 
-def levels(symbol):
+MATH_COMPUTE_SCHEMA = "math.market.compute.v1"
+MATH_RESULT_SCHEMA = "math.market.result.v1"
+LEVEL_SIDES = {"high", "low"}
+
+def _math_compute_batch():
+    try:
+        from market_compute_api import SCHEMA, RESULT, compute_batch
+    except ImportError as exc:
+        raise SourceUnavailable("Math SDK not installed") from exc
+    if SCHEMA != MATH_COMPUTE_SCHEMA or RESULT != MATH_RESULT_SCHEMA:
+        raise SourceUnavailable("Math SDK version mismatch")
+    return compute_batch
+
+def _closed_candles(rows, now_ms):
+    closed, seen = [], set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise SourceUnavailable("Grid invalid rows")
+        t, h, l = row.get("t"), row.get("h"), row.get("l")
+        if (type(t) not in (int, float) or type(h) not in (int, float) or type(l) not in (int, float)
+                or t != t or h != h or l != l or t in (float("inf"), float("-inf"))):
+            raise SourceUnavailable("Grid invalid rows")
+        if float(t) != int(t) or int(t) < 0 or int(t) % 60000:
+            raise SourceUnavailable("Grid invalid rows")
+        start = int(t)
+        if start in seen:
+            raise SourceUnavailable("Grid duplicate candle")
+        seen.add(start)
+        if start + 60000 > now_ms:
+            continue  # the forming minute is not CLOSED; never offered to Math
+        # repr() is the shortest round-trip text of the legacy binary64 value: no precision is invented.
+        closed.append({"start_ms": start, "high": repr(float(h)), "low": repr(float(l)), "complete": True})
+    return closed
+
+def levels(symbol, *, now_ms=None, compute=None):
     validate(symbol)
-    raise SourceUnavailable("Owner levels producer not bound")
+    rows = _legacy("candles", "rows", symbol, 1000)
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    closed = _closed_candles(rows, now_ms)
+    if not closed:
+        return []
+    compute = compute or _math_compute_batch()
+    source = {"snapshot_sha256": hashlib.sha256(json.dumps(closed, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+              "as_of_ms": closed[-1]["start_ms"] + 60000,
+              "units": {"price": "quote/base", "volume": "base"}}
+    request = {"schema": MATH_COMPUTE_SCHEMA, "execution_authority": False, "source": source,
+               "operations": [{"operation": "untouched_decimal_levels", "input": {"candles": closed}}]}
+    expected_source = json.loads(json.dumps(source))  # private copy: callee cannot rewrite what we compare against
+    try:
+        response = compute(request)
+    except ValueError as exc:
+        raise SourceUnavailable("Math rejected levels request") from exc
+    if (not isinstance(response, dict) or response.get("schema") != MATH_RESULT_SCHEMA
+            or response.get("execution_authority") is not False or response.get("trading_authorized") is not False
+            or response.get("source") != expected_source or not isinstance(response.get("results"), list)
+            or len(response["results"]) != 1 or response["results"][0].get("operation") != "untouched_decimal_levels"):
+        raise SourceUnavailable("Math levels response invalid")
+    out = []
+    for level in response["results"][0].get("value") or []:
+        if (not isinstance(level, dict) or level.get("side") not in LEVEL_SIDES
+                or not isinstance(level.get("price"), str) or type(level.get("origin_ms")) is not int):
+            raise SourceUnavailable("Math levels response invalid")
+        out.append({"side": level["side"], "price": float(level["price"]), "price_text": level["price"],
+                    "origin_ms": level["origin_ms"], "producer": "math", "provenance": "GRID_V1_LEGACY_NOT_ATTESTED"})
+    return out
 
 def nodes():
     return _legacy("nodes", "nodes")
