@@ -107,3 +107,23 @@ def crossed_owned_ids(rows, previous, current, *, contiguous=False,
         if min(previous, current) <= price <= max(previous, current):
             found.append(ident)
     return tuple(found)
+
+
+def confirmed_owned_ids(rows, imported_ownership):
+    """Owned terminal rows that an imported Meta ``level_map`` also records.
+
+    ``imported_ownership`` is ``{signature: metascalp_id}`` for one connection
+    and symbol, e.g. ``MetaLevelArchive.level_ownership`` from
+    :mod:`terminan.meta_levels_import`. A row is returned only if it is owned
+    by note (:func:`owned_id`) and the imported map binds the same signature to
+    the same terminal ID. Read-only; the terminal remains the authority.
+    """
+    found = []
+    for row in parse_rows(rows):
+        ident = owned_id(row)
+        if ident is None:
+            continue
+        note = str(row.get("note") or row.get("Note"))
+        if imported_ownership.get(note[len(PREFIX):]) == ident:
+            found.append(ident)
+    return tuple(found)

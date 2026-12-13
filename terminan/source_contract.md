@@ -19,6 +19,10 @@ Terminan must not connect to Bybit or run a market-data WebSocket. Cluster Grid 
 - GET /internal/v1/runs/{run_id}/metrics: metrics and denominator, sample count, drawdown, fee/slippage assumptions.
 - GET /internal/v1/science?run_id=: method/version, hypotheses, datasets, confidence, out-of-sample splits, charts, artifacts and publication/fencing status.
 
+## Retired Meta data (one-time import)
+
+The retired Meta `meta_analyse` schema reaches Terminan only as a UNI export bundle (`uni.donor-retirement.meta-export.v1`), never as a database connection. `paper_fills` goes to `PaperReplayLedger.import_meta_fills`; `level_map` and `level_sync_journal` (INGEST) and `checkpoints` (ARCHIVE_ONLY) go to `terminan.meta_levels_import`, which verifies the whole bundle before reading its own tables and stores them in a dedicated local SQLite file with an acceptance receipt (`terminan.meta-levels-import-receipt.v1`). Grid and Math tables in the bundle are verified but never read.
+
 ## Semantics
 
 All event times are UTC Unix milliseconds. Candles are keyed by open time and timeframe. Event markers are not snapped to the nearest candle when timestamps differ. Never invent trades from aggregate metrics or infer real fills from signal events. Filter run results by symbol and exact dataset fingerprint. No look-ahead: a POC-close decision at minute T is available only after that candle closes; a trade fill cannot be backdated to that candle close unless execution evidence exists. Footprint POC ties are resolved deterministically. Distinguish historical, partial, stale, unavailable and live states. For large history, paginate and cap rows; no unbounded queries. API versions evolve additively; unknown fields are ignored. Scientific visualizations must label in-sample vs out-of-sample.

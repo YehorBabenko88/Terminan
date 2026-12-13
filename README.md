@@ -159,6 +159,43 @@ TERMINAN_GRID_URL=http://grid:8000 TERMINAN_GRID_TOKEN=... terminan-companion
 - **Paper only**: the monitor uses `terminan.paper.PaperEngine`; no exchange
   orders are ever sent.
 
+### Retired Meta data (`uni.donor-retirement.meta-export.v1`)
+
+UNI exports the retired `meta_analyse` schema once, read-only, as a verified
+bundle. Terminan receives four of its tables:
+
+| Table | Disposition | Terminan receiver |
+|---|---|---|
+| `paper_fills` | INGEST | `terminan.paper_ledger.PaperReplayLedger.import_meta_fills` (UNI `terminan-import-fills`) |
+| `level_map`, `level_sync_journal` | INGEST | `terminan.meta_levels_import.MetaLevelArchive` |
+| `checkpoints` | ARCHIVE_ONLY | `MetaLevelArchive`, verified rows kept for audit; nothing resumes them |
+
+```
+python -m terminan.meta_levels_import verify <bundle>
+python -m terminan.meta_levels_import import <bundle> --store <levels.sqlite3> [--source-id ID]
+python -m terminan.meta_levels_import receipt --store <levels.sqlite3> --source-id ID
+```
+
+`import` verifies the whole bundle itself (manifest digest, file SHA256,
+`meta.persisted-state.digest.v1` row digests, row counts, canonical rows,
+manifest rebuilt from the pinned table map, no extra files or symlinks),
+then writes the three tables to a dedicated local SQLite file in one
+transaction, and prints a `terminan.meta-levels-import-receipt.v1` receipt
+with `(table, row_count, sha256, file_sha256)` per table for comparison with
+the manifest. The source ID defaults to the bundle label. Retrying the same
+bundle returns the stored receipt; a different bundle under the same source
+ID is refused (`ReplayConflict`); any failure rolls back the whole import.
+Errors are printed as `ERROR <code>` with exit status 2. Grid, Math and
+`paper_fills` tables are refused (`TABLE_NOT_OWNED:<table>`).
+
+Imported level ownership is a read-only previous-state seed:
+`MetaLevelArchive.level_ownership(source_id, connection_id, symbol)` gives
+`{signature: metascalp_id}` for `metascalp_levels.confirmed_owned_ids`, and
+`sync_record(...)` gives a companion `SyncRecord` for
+`companion.recovery.decide_recovery`. The MetaScalp terminal stays the
+authority; levels are still recomputed from verified history before any
+terminal change.
+
 Meta's own PostgreSQL storage, Bybit archive downloader, history backfill and
 Windows service commissioning were dropped: Grid collects and stores market
 history. Tests: `pytest tests/companion` (CI: `.github/workflows/companion.yml`).

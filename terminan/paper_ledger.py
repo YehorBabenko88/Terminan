@@ -19,8 +19,9 @@ _META_RECEIPT = {
 }
 
 
-def _meta_digest():
-    return sha256(b"meta.persisted-state.digest.v1\0paper_fills\0")
+def _meta_digest(table="paper_fills"):
+    """Start a donor ``meta.persisted-state.digest.v1`` row digest for one table."""
+    return sha256(b"meta.persisted-state.digest.v1\0" + table.encode("ascii") + b"\0")
 
 
 def _add_meta_row(digest, raw):
@@ -41,13 +42,18 @@ def _encode_meta_fill(row):
             value = Decimal(row[index])
             if not value.is_finite() or str(value) != row[index]:
                 raise ValueError("expected canonical finite Decimal text")
-        stamp = datetime.fromisoformat(row[9])
-        if (not row[9].endswith("+00:00")
-                or stamp.isoformat(timespec="microseconds") != row[9]):
-            raise ValueError("expected canonical UTC timestamp")
+        _check_meta_timestamp(row[9])
     except (InvalidOperation, ValueError) as exc:
         raise ValueError("invalid legacy fill decimal or timestamp") from exc
     return raw
+
+
+def _check_meta_timestamp(text):
+    """Meta export timestamps: UTC ISO 8601 with microseconds and ``+00:00``."""
+    stamp = datetime.fromisoformat(text)
+    if (not text.endswith("+00:00")
+            or stamp.isoformat(timespec="microseconds") != text):
+        raise ValueError("expected canonical UTC timestamp")
 
 
 def _validate_meta_source(source_id):
