@@ -329,7 +329,7 @@ def verify_meta_export(root):
         if digest != entry.get("sha256"):
             raise MetaImportError("ROW_DIGEST_MISMATCH:" + name)
         rebuilt.append(_entry(name, True, count, digest, file_sha, size))
-    if manifest != _manifest(label, rebuilt):
+    if canonical_json(manifest) != canonical_json(_manifest(label, rebuilt)):
         raise MetaImportError("MANIFEST_MAPPING_MISMATCH")
     extra = sorted(files - expected_files)
     if extra:
@@ -410,6 +410,11 @@ class MetaLevelArchive:
 
     def __init__(self, path):
         self.path = Path(path)
+        if self.path.is_symlink():
+            raise MetaImportError("STORE_IS_SYMLINK")
+        for parent in self.path.resolve().parents:
+            if (parent / MANIFEST).is_file() and (parent / MANIFEST_DIGEST).is_file():
+                raise MetaImportError("STORE_INSIDE_BUNDLE")
         with closing(self._connect()) as database:
             if self._application_id(database) == _APPLICATION_ID:
                 return
@@ -462,6 +467,8 @@ class MetaLevelArchive:
         ``terminan.meta-levels-import-receipt.v1`` receipt.
         """
         root = Path(root)
+        if self.path.resolve().is_relative_to(root.resolve()):
+            raise MetaImportError("STORE_INSIDE_BUNDLE")
         manifest, manifest_sha256 = verify_meta_export(root)
         if source_id is None:
             source_id = manifest["source_label"]
@@ -550,8 +557,21 @@ class MetaLevelArchive:
                     or receipt["manifest_sha256"] != row[0]
                     or [item["table"] for item in receipt["tables"]] != list(OWNED_TABLES)):
                 raise ValueError
+            label = receipt['source_label']
+            if (type(label) is not str or not _LABEL.fullmatch(label)
+                    or type(row[0]) is not str or not _HEX64.fullmatch(row[0])):
+                raise ValueError
+            entries = []
             for item in receipt["tables"]:
+                if (type(item['row_count']) is not int or item['row_count'] < 0
+                        or any(type(item[k]) is not str or not _HEX64.fullmatch(item[k])
+                               for k in ('sha256', 'file_sha256'))):
+                    raise ValueError
+                entries.append(dict(item, receiver='terminan', present=True))
                 self._verify_table(database, source_id, item)
+            expected = build_receipt(source_id, {'source_label': label, 'tables': entries}, row[0])
+            if canonical_json(expected).decode('ascii') != row[1]:
+                raise ValueError
         except (KeyError, TypeError, ValueError) as exc:
             raise MetaImportError("STORE_INTEGRITY_FAILURE") from exc
         return receipt
@@ -564,15 +584,23 @@ class MetaLevelArchive:
         ).fetchone() != (item["row_count"], item["sha256"]):
             raise ValueError
         digest = _meta_digest(table)
+        file_digest = sha256()
         total = 0
         for ordinal, raw, *columns in self._stored_rows(database, source_id, table):
             total += 1
             if ordinal != total or type(raw) is not bytes or len(raw) > MAX_ROW_BYTES:
                 raise ValueError
-            if columns and json.loads(raw) != columns:
+            parsed = json.loads(raw)
+            if type(parsed) is not list or len(parsed) != len(TABLES[table][1]):
+                raise ValueError
+            _check_owned_row(table, parsed)
+            if canonical_json(parsed) != raw or (columns and canonical_json(columns) != raw):
                 raise ValueError
             _add_meta_row(digest, raw)
+            file_digest.update(raw + b'\n')
         if (total, digest.hexdigest()) != (item["row_count"], item["sha256"]):
+            raise ValueError
+        if file_digest.hexdigest() != item['file_sha256']:
             raise ValueError
 
     # -- read-only API -----------------------------------------------------

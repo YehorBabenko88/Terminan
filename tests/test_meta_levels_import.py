@@ -276,11 +276,18 @@ class TamperTests(Base):
         (self.bundle / "tables/terminan/notes.txt").write_text("x")
         self.assertRefused("UNEXPECTED_BUNDLE_FILE:tables/terminan/notes.txt")
         os.remove(self.bundle / "tables/terminan/notes.txt")
-        os.symlink(self.bundle / "manifest.json", self.bundle / "link")
-        self.assertRefused("SYMLINK_IN_BUNDLE")
-        os.remove(self.bundle / "link")
         os.remove(self.bundle / "tables/terminan/checkpoints.jsonl")
         self.assertRefused("TABLE_FILE_MISSING:checkpoints")
+
+    def test_symlink_fixture_is_refused(self):
+        try:
+            os.symlink(self.bundle / "manifest.json", self.bundle / "link")
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) == 1314:
+                self.skipTest('Windows symlink fixture unavailable: WinError 1314')
+            raise
+        self.assertRefused("SYMLINK_IN_BUNDLE")
+        os.remove(self.bundle / "link")
 
     def test_manifest_mapping(self):
         manifest = json.loads((self.bundle / "manifest.json").read_bytes())
@@ -416,3 +423,41 @@ class CliTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewManifestTypeTests(Base):
+    def test_review_manifest_bool_and_integer_are_distinct(self):
+        manifest = json.loads((self.bundle / 'manifest.json').read_bytes())
+        manifest['execution_authority'] = 0
+        write_manifest(self.bundle, manifest)
+        with self.assertRaises(mli.MetaImportError):
+            mli.verify_meta_export(self.bundle)
+
+
+class ReviewStoredReceiptTests(Base):
+    def test_review_receipt_cannot_claim_execution_authority(self):
+        receipt = self.store.import_bundle(self.bundle)
+        receipt['execution_authority'] = True
+        with closing(sqlite3.connect(self.store_path)) as db:
+            db.execute('DROP TRIGGER meta_level_imports_no_update')
+            db.execute('UPDATE meta_level_imports SET receipt=?', (encode(receipt).decode(),))
+            db.commit()
+        self.assertCode('STORE_INTEGRITY_FAILURE', self.store.receipt, receipt['source_id'])
+
+
+class ReviewBundleWriteBoundaryTests(Base):
+    def test_review_store_cannot_be_created_inside_source_bundle(self):
+        target = self.bundle / 'archive.sqlite'
+        self.assertCode('STORE_INSIDE_BUNDLE', mli.MetaLevelArchive, target)
+        self.assertFalse(target.exists())
+
+
+class ReviewStoredFileDigestTests(Base):
+    def test_review_receipt_file_digest_matches_stored_rows(self):
+        receipt = self.store.import_bundle(self.bundle)
+        receipt['tables'][0]['file_sha256'] = '0' * 64
+        with closing(sqlite3.connect(self.store_path)) as db:
+            db.execute('DROP TRIGGER meta_level_imports_no_update')
+            db.execute('UPDATE meta_level_imports SET receipt=?', (encode(receipt).decode(),))
+            db.commit()
+        self.assertCode('STORE_INTEGRITY_FAILURE', self.store.receipt, receipt['source_id'])
