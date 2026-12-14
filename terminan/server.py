@@ -1,20 +1,51 @@
-"""Loopback-only static UI and bounded JSON endpoints."""
+"""Loopback-only static UI, bounded JSON views and the operator control MVP.
+
+Write routes: ``/api/paper/replay`` (offline) and ``/api/control/*`` (see
+:mod:`terminan.control`; disabled unless ``TERMINAN_CONTROL_TOKEN`` is set).
+"""
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from urllib.parse import parse_qs, urlsplit
-from . import data
+from . import control, data, system
 from .monitor import fleet_snapshot
 
+_JSON_HEADERS = (
+    ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
+    ("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'"))
+
 class Handler(BaseHTTPRequestHandler):
+    def _send_json(self, status, result):
+        body = json.dumps(result, allow_nan=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        for name, value in _JSON_HEADERS:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
-        """Offline paper replay only. Never exposes order or market-write routes."""
+        """Offline paper replay and allowlisted operator control. No order routes."""
+        url = urlsplit(self.path)
+        if url.path.startswith("/api/control/") or url.path == "/api/control":
+            if url.query:
+                return self._send_json(404, {"error": "UNKNOWN_CONTROL_ACTION"})
+            self.connection.settimeout(3)
+            try:
+                status, result = control.handle(url.path, self.headers, self.rfile,
+                                                 self.client_address[0])
+            except Exception:
+                status, result = 503, {"error": "CONTROL_UNAVAILABLE"}
+            return self._send_json(status, result)
+        return self._paper_replay(url)
+
+    def _paper_replay(self, url):
         from .paper import replay_paper
-        from urllib.parse import urlsplit
         from json import JSONDecodeError
 
-        if urlsplit(self.path).path != "/api/paper/replay" or urlsplit(self.path).query:
+        if url.path != "/api/paper/replay" or url.query:
             return self.send_error(404)
         status, result = 400, {"error": "INVALID_OFFLINE_REPLAY"}
         try:
@@ -55,15 +86,7 @@ class Handler(BaseHTTPRequestHandler):
             pass  # Never leak input or internal errors.
         except Exception:
             status, result = 503, {"error": "OFFLINE_REPLAY_UNAVAILABLE"}
-        body = json.dumps(result, allow_nan=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_json(status, result)
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -71,6 +94,9 @@ class Handler(BaseHTTPRequestHandler):
             body = files("terminan").joinpath("monitor.html" if url.path == "/monitor" else "index.html").read_bytes()
             self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8")
         elif url.path.startswith("/api/"):
+            if not control._loopback_host(self.headers.get("Host", "")):
+                # DNS-rebinding defence: only loopback Host names are served.
+                return self._send_json(403, {"error": "HOST_NOT_LOOPBACK"})
             q = parse_qs(url.query)
             symbol = q.get("symbol",["BTCUSDT"])[0]
             timeframe = q.get("timeframe",["1m"])[0]
@@ -85,12 +111,20 @@ class Handler(BaseHTTPRequestHandler):
                     result={"symbol":symbol,"events":[],"state":"SOURCE_ADAPTER_NOT_CONNECTED"}
                 elif url.path == "/api/grid/footprint": result = data.footprint(symbol)
                 elif url.path == "/api/grid/source": result = data.grid_source_status()
-                elif url.path == "/api/status": result = {"mode":"READ_ONLY","grid_source":data.grid_source_status()}
-                else: return self.send_error(404)
+                elif url.path == "/api/status":
+                    ctl = control.status()
+                    result = {"mode": "CONTROL_ENABLED" if ctl["control_enabled"] else "READ_ONLY",
+                              **ctl, "grid_source": data.grid_source_status()}
+                elif url.path == "/api/levels/meta": result = system.meta_levels(symbol)
+                else:
+                    result = system_view(url.path, q)
+                    if result is None: return self.send_error(404)
                 body = json.dumps(result,allow_nan=False,default=str).encode()
                 self.send_response(200); self.send_header("Content-Type","application/json; charset=utf-8")
                 if url.path in ("/api/instruments", "/api/candles"):
                     self.send_header("X-Terminan-Data-Status", data.GRID_API)
+            except system.NotFound:
+                body = b'{"error":"not found"}'; self.send_response(404); self.send_header("Content-Type","application/json")
             except data.GridUnavailable:
                 body = b'{"error":"Grid unavailable"}'; self.send_response(503); self.send_header("Content-Type","application/json")
             except ValueError as exc:
@@ -103,6 +137,33 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
 
 LEVEL_TIMEFRAMES = ("1h", "4h", "1d")
+
+_SYSTEM_VIEWS = {
+    "/api/grid/health": system.health,
+    "/api/grid/status": system.grid_status,
+    "/api/grid/lifecycle": system.lifecycle,
+    "/api/grid/update/status": system.update_status,
+}
+
+
+def system_view(path, query):
+    """Grid system views and compute jobs; None for an unknown route."""
+    if path in _SYSTEM_VIEWS:
+        return _SYSTEM_VIEWS[path]()
+    if path == "/api/compute/jobs":
+        raw = query.get("limit", ["50"])[0]
+        if not raw.isdecimal() or len(raw) > 4:
+            raise ValueError("invalid limit")
+        return system.jobs(int(raw))
+    parts = path.split("/")
+    if len(parts) in (5, 6) and parts[:4] == ["", "api", "compute", "jobs"]:
+        if not system.valid_id(parts[4]):
+            raise ValueError("invalid job id")
+        if len(parts) == 5:
+            return system.job(parts[4])
+        if parts[5] == "result":
+            return system.job_result(parts[4])
+    return None
 
 
 def levels_for(symbol, now_ms=None):
@@ -122,5 +183,6 @@ def run():
     if host not in ("127.0.0.1","localhost","::1"):
         raise SystemExit("Remote binding disabled until authentication is implemented")
     server=ThreadingHTTPServer((host,8765),Handler)
-    print("Terminan read-only: http://127.0.0.1:8765")
+    mode = "control enabled" if control.enabled() else "read-only"
+    print(f"Terminan ({mode}): http://127.0.0.1:8765")
     server.serve_forever()

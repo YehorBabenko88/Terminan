@@ -1,11 +1,14 @@
 # Terminan
 
-Read-only research terminal for Bybit Cluster Grid. No order submission.
+The operator's window into the whole system: market charts, research and
+backtest results, fleet and Grid state, and an allowlisted operator control
+MVP that forwards commands to Grid. No order submission. Terminan collects no
+market data (Grid does) and computes no market math (Math does).
 
 Run with Python 3.12 or later: `python -m terminan`. Open http://127.0.0.1:8765.
 
 Terminan opens no other module's database. All data comes from Grid's
-read-only HTTP API (`/market/v1`, see Grid's README):
+HTTP API (`/market/v1` and coordinator routes, see Grid's README):
 
 - `TERMINAN_GRID_URL`: Grid coordinator base URL, e.g. `http://127.0.0.1:8000`.
 - `TERMINAN_GRID_TOKEN`: Grid's shared token (`GRID_SHARED_TOKEN`), sent as `x-grid-token`.
@@ -16,18 +19,83 @@ read-only HTTP API (`/market/v1`, see Grid's README):
 | `/api/candles?symbol&timeframe` | `/market/v1/candles` (OHLC, volume, delta, POC per candle) |
 | `/api/grid/footprint?symbol` | `/market/v1/footprint`, summed per price over the last hour |
 | `/api/levels?symbol` | 1h/4h/1d candles; untouched levels computed by Math (`untouched_timeframe_levels`) on closed candles only |
-| `/api/research?symbol` | `/market/v1/research` (Strattester results) |
+| `/api/research?symbol` | `/market/v1/research` (Math/Grid backtest results), rendered as a table |
 | `/api/monitor` | `/market/v1/nodes` |
-| `/api/grid/source`, `/api/status` | connection state: `NOT_CONFIGURED`, `UNAVAILABLE` or `CONNECTED` |
+| `/api/grid/source`, `/api/status` | connection state: `NOT_CONFIGURED`, `UNAVAILABLE` or `CONNECTED`; `/api/status` also reports `control_enabled`, `control_state`, `control_actions` |
+| `/api/grid/health` | `GET /health` (`ok`, `service`, `runtime_state`) |
+| `/api/grid/status` | `GET /status` (node heartbeat scalars without secret-looking keys, assignments, instrument count) |
+| `/api/grid/lifecycle` | `GET /lifecycle` (phase, completed phases, capabilities) |
+| `/api/grid/update/status` | `GET /control/update/status` (CONTROL self-update state) |
+| `/api/compute/jobs?limit` | `GET /compute/jobs` (Grid compute jobs, at most 200) |
+| `/api/compute/jobs/{job_id}` | `GET /compute/jobs/{job_id}` (404 if Grid has no such job) |
+| `/api/compute/jobs/{job_id}/result` | `GET /compute/jobs/{job_id}/result` (Math `math.backtest.result.v1`: status, metrics, trades, digests) |
+| `/api/levels/meta?symbol` | local imported Meta archive (see below); no Grid call |
+
+System and compute-job views answer `{"source", "state", "data"}` with
+`state` `OK`, `NOT_CONFIGURED` (no `TERMINAN_GRID_URL`, no network attempted)
+or `UNAVAILABLE` (Grid failed, refused or answered outside the contract;
+answers are capped at 1 MiB, must be JSON objects of the expected shape and
+are projected onto known fields). A Math result that claims
+`execution_authority` or `trading_authorized` is refused. All `/api/` GET
+routes answer only loopback `Host` names (DNS-rebinding defence).
 
 Without `TERMINAN_GRID_URL` every view is empty. When Grid fails or answers
 outside the contract, routes return 503 `{"error": "Grid unavailable"}`
 without details. Responses are capped at 4 MiB; redirects are not followed.
 
-Test with `python -m pytest -q tests`.
+Test with `python -m unittest discover -s tests` (CI) or `python -m pytest -q tests`.
 
 DOM, tape and live trading are deliberately disabled pending a streaming L2
 adapter. The service only binds to loopback.
+
+The monitor page (`/monitor`) shows the fleet, Grid health/lifecycle/update
+state, compute jobs with their result metrics, and the operator controls.
+
+## Operator control (MVP)
+
+Terminan's first write actions. They only forward allowlisted commands to
+Grid; Terminan executes nothing itself.
+
+| Terminan route | Grid call |
+|---|---|
+| `POST /api/control/nodes/{node_id}/pause` | `POST /nodes/{node_id}/commands` `{"action":"pause"}` |
+| `POST /api/control/nodes/{node_id}/resume` | `POST /nodes/{node_id}/commands` `{"action":"resume"}` |
+| `POST /api/control/nodes/{node_id}/restart` (body `{"confirm":"restart"}`) | `POST /nodes/{node_id}/commands` `{"action":"restart"}` |
+| `POST /api/control/jobs` (body: `math.backtest.job.v1` request without `job_id`) | `POST /compute/jobs` |
+| `POST /api/control/jobs/{job_id}/cancel` | `POST /compute/jobs/{job_id}/cancel` |
+
+Safety model (everything fails closed):
+
+- **Off by default.** Enabled only when `TERMINAN_CONTROL_TOKEN` is set to at
+  least 16 characters; otherwise every control route answers 403
+  `CONTROL_DISABLED`. The operator types the token into the monitor page; it
+  is held in page memory and sent as `X-Terminan-Operator-Token`, compared in
+  constant time.
+- **CSRF / DNS rebinding.** `Host` must be `127.0.0.1`, `localhost` or
+  `[::1]` with a port; `Origin` is required and must equal `http://<Host>`;
+  `Sec-Fetch-Site`, if sent, must be `same-origin`; the custom header
+  `X-Terminan-Control: 1` is required (Terminan never answers CORS preflights).
+- **Strict input.** `application/json` only, at most 16 KiB, no
+  transfer/content encoding, no duplicate keys or non-finite numbers, no query
+  string. Only the five actions above exist; `stop`, `update`, `uninstall`,
+  lifecycle changes etc. are 404 `UNKNOWN_CONTROL_ACTION`. Job requests are
+  checked structurally (schema, strategy id/version/parameters, 1-256 symbols,
+  `start_ms < end_ms`, known timeframe, positive decimal-string capital);
+  Grid assigns `job_id` and Math validates again.
+- **Audit.** Every action that passes the provenance check is appended to
+  `<state dir>/control-audit.jsonl` (mode 0600, append-only, fsync) *before*
+  Grid is called (if the audit line cannot be written the action is refused
+  with 503 `AUDIT_LOG_UNAVAILABLE`), and its outcome (`ACCEPTED`, `REFUSED`,
+  `GRID_REFUSED`, `GRID_UNAVAILABLE`) afterwards. Tokens and request bodies
+  are never logged; job submissions are logged by `request_sha256`.
+  Provenance (CSRF) refusals are not logged so a foreign page cannot grow the
+  log. State dir: `TERMINAN_STATE_DIR`, else `%LOCALAPPDATA%/Terminan`, else
+  `~/.terminan`.
+- **No secret exposure.** The Grid token is sent only to Grid; answers to
+  the browser are projected (`command_id`/`job_id`, `status`); Grid error text
+  is never passed through.
+- Loopback bind is unchanged; there is still no remote authentication, so
+  Terminan must not be exposed beyond the operator's machine.
 
 ## Offline paper replay (Stage 8, NO_GO)
 
@@ -187,6 +255,13 @@ bundle returns the stored receipt; a different bundle under the same source
 ID is refused (`ReplayConflict`); any failure rolls back the whole import.
 Errors are printed as `ERROR <code>` with exit status 2. Grid, Math and
 `paper_fills` tables are refused (`TABLE_NOT_OWNED:<table>`).
+
+The terminal's levels panel shows the imported ownership read-only when
+`TERMINAN_META_LEVELS_ARCHIVE` (an existing archive file; the viewer never
+creates one), `TERMINAN_META_LEVELS_SOURCE_ID` and
+`TERMINAN_META_LEVELS_CONNECTION_ID` are set (`GET /api/levels/meta`);
+otherwise the panel is hidden. The archive holds `signature -> metascalp_id`
+only (no prices), so it is listed, not drawn on the chart.
 
 Imported level ownership is a read-only previous-state seed:
 `MetaLevelArchive.level_ownership(source_id, connection_id, symbol)` gives

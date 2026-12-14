@@ -1,7 +1,7 @@
 """Read-only client of Grid's /market/v1 API.
 
 Terminan opens no other module's database. Market data, fleet telemetry and
-Strattester research results all come from Grid over HTTP:
+Math/Grid backtest results all come from Grid over HTTP:
 
 - ``TERMINAN_GRID_URL``: Grid coordinator base URL, e.g. ``http://127.0.0.1:8000``.
 - ``TERMINAN_GRID_TOKEN``: Grid's shared token (sent as ``x-grid-token``).
@@ -27,6 +27,17 @@ class GridUnavailable(Exception):
     """Grid is not configured, unreachable or answered outside the contract."""
 
 
+class GridRefused(GridUnavailable):
+    """Grid answered a well-formed 400/404/409: the request itself was refused.
+
+    ``status`` is Grid's HTTP status. Grid's error text is never kept.
+    """
+
+    def __init__(self, status):
+        super().__init__(f"Grid refused with HTTP {status}")
+        self.status = status
+
+
 def validate(symbol, timeframe="1m"):
     if not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol) or timeframe not in TIMEFRAMES:
         raise ValueError("invalid symbol or timeframe")
@@ -46,6 +57,48 @@ def grid_endpoint():
     except ValueError:
         raise GridUnavailable("invalid TERMINAN_GRID_URL port") from None
     return parts.scheme, parts.hostname, port, parts.path.rstrip("/")
+
+
+def _grid_request(method, target, payload=None, max_bytes=MAX_RESPONSE_BYTES):
+    """One coordinator request (system views, control): no redirects, bounded
+    size, strict JSON object. ``grid_get`` stays a separate GET-only client
+    for the read-only ``/market/v1`` API.
+
+    ``target`` is an absolute Grid path (already quoted). The Grid token is
+    sent only to Grid and never returned to callers.
+    """
+    endpoint = grid_endpoint()
+    if endpoint is None:
+        raise GridUnavailable("TERMINAN_GRID_URL not set")
+    scheme, host, port, base = endpoint
+    cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    conn = cls(host, port, timeout=TIMEOUT_SECONDS)
+    headers = {"Accept": "application/json", "Connection": "close",
+               "x-grid-token": os.environ.get("TERMINAN_GRID_TOKEN", "")}
+    body = None
+    if payload is not None:
+        body = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    try:
+        conn.request(method, base + target, body=body, headers=headers)
+        response = conn.getresponse()
+        raw = response.read(max_bytes + 1)
+        if response.status in (400, 404, 409, 422):
+            raise GridRefused(response.status)
+        if response.status != 200:
+            raise GridUnavailable(f"Grid answered HTTP {response.status}")
+        if len(raw) > max_bytes:
+            raise GridUnavailable("Grid response too large")
+        result = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+    except GridUnavailable:
+        raise
+    except (OSError, http.client.HTTPException, UnicodeDecodeError, ValueError) as exc:
+        raise GridUnavailable(type(exc).__name__) from None
+    finally:
+        conn.close()
+    if type(result) is not dict:
+        raise GridUnavailable("Grid response is not a JSON object")
+    return result
 
 
 def grid_get(path, **params):
@@ -75,6 +128,18 @@ def grid_get(path, **params):
     if type(body) is not dict or body.get("api") != GRID_API:
         raise GridUnavailable("unexpected Grid API version")
     return body
+
+
+def grid_call(method, path, payload=None, max_bytes=MAX_RESPONSE_BYTES, **params):
+    """GET/POST one Grid coordinator route outside ``/market/v1``.
+
+    Used for system views and operator control. ``path`` must be an absolute,
+    already-validated Grid path. Raises :class:`GridRefused` for 400/404/409/422.
+    """
+    if method not in ("GET", "POST") or not path.startswith("/") or "?" in path:
+        raise ValueError("invalid Grid call")
+    target = path + ("?" + urlencode(params) if params else "")
+    return _grid_request(method, target, payload if method == "POST" else None, max_bytes)
 
 
 def _reject_constant(_value):
