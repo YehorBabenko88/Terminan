@@ -200,6 +200,10 @@ def _job(row):
     job.update({key: _timestamp(row.get(key)) for key in _JOB_TIMES})
     job["attempts"] = _opt_int(row.get("attempts"))
     job["request"] = _request_summary(row.get("request"))
+    # Grid's availability flag decides whether the UI offers the result; only a
+    # real boolean is accepted (missing/other -> None, never coerced to True).
+    available = row.get("result_available")
+    job["result_available"] = available if type(available) is bool else None
     return job
 
 

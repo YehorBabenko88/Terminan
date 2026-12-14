@@ -193,6 +193,20 @@ class SystemViewTests(unittest.TestCase):
         self.assertIn(("GET", "/compute/jobs/job-1/result"), paths)
         self.assertTrue(all(token == GRID_TOKEN for _, _, token, _ in grid.requests))
 
+    def test_job_views_carry_grid_result_availability(self):
+        grid = FakeGrid()
+        cases = ((True, True), (False, False), ("yes", None), (1, None))
+        with grid.serve(), terminan() as (client, _):
+            for given, shown in cases:
+                with self.subTest(given=given):
+                    row = {**JOB, "result_available": given}
+                    grid.overrides[("GET", "/compute/jobs/job-1")] = (200, row)
+                    grid.overrides[("GET", "/compute/jobs")] = (200, {"jobs": [row]})
+                    self.assertIs(client.get("/api/compute/jobs/job-1")[1]["data"]["result_available"], shown)
+                    self.assertIs(client.get("/api/compute/jobs")[1]["data"][0]["result_available"], shown)
+            grid.overrides[("GET", "/compute/jobs/job-1")] = (200, JOB)  # field absent
+            self.assertIsNone(client.get("/api/compute/jobs/job-1")[1]["data"]["result_available"])
+
     def test_math_v1_nested_metrics_preserved_over_http(self):
         grid = FakeGrid()
         metrics = {"per_symbol": {"BTCUSDT": {
