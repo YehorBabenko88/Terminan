@@ -60,8 +60,8 @@ async function refreshJobs(){
   try{const v=await getJSON('/api/compute/jobs?limit=50');e('jobs').replaceChildren();
     if(v.state!=='OK'){e('jobsmsg').textContent=stateText(v);return}
     e('jobsmsg').textContent=v.data.length?'':'Задач нет';
-    v.data.forEach(j=>{const row=document.createElement('tr');td(row,j.job_id);td(row,j.status);const rq=j.request||{};td(row,rq.strategy_id?rq.strategy_id+' '+(rq.strategy_version||''):null);td(row,rq.symbols?rq.symbols.join(', '):null);td(row,j.node_id);td(row,j.attempts);td(row,j.updated_at||j.created_at);const act=td(row,'');act.textContent='';const rb=document.createElement('button');rb.textContent='Результат';rb.onclick=()=>showResult(j.job_id);act.append(rb);ctlButton(act,'Отменить',()=>cancelJob(j.job_id),true);e('jobs').append(row)})}
-  catch(err){e('jobsmsg').textContent='Задачи недоступны: '+err.message}}
+    v.data.forEach(j=>{const row=document.createElement('tr');td(row,j.job_id);td(row,j.status);const rq=j.request||{};td(row,rq.strategy_id?rq.strategy_id+' '+(rq.strategy_version||''):null);td(row,rq.symbols?rq.symbols.join(', '):null);td(row,j.node_id);td(row,j.attempts);td(row,j.updated_at||j.created_at);const act=td(row,'');act.textContent='';const rb=document.createElement('button');rb.textContent='Результат';rb.disabled=j.result_available!==true;rb.title=j.result_available===false?'Результат ещё недоступен':j.result_available===true?'':'Доступность результата неизвестна';rb.onclick=()=>{if(j.result_available===true)showResult(j.job_id)};act.append(rb);ctlButton(act,'Отменить',()=>cancelJob(j.job_id),true);e('jobs').append(row)})}
+  catch(err){e('jobs').replaceChildren();e('jobsmsg').textContent='Задачи недоступны: '+err.message}}
 async function refreshSystem(){
   const views=[['health','/api/grid/health',d=>[['ok',d.ok],['service',d.service],['runtime_state',d.runtime_state]]],
     ['lifecycle','/api/grid/lifecycle',d=>[['phase',d.phase],['completed',d.completed.join(', ')],['capabilities',Object.entries(d.capabilities).map(([k,v])=>k+'='+v).join(', ')],['updated_at',d.updated_at]]],
