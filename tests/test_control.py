@@ -193,6 +193,44 @@ class SystemViewTests(unittest.TestCase):
         self.assertIn(("GET", "/compute/jobs/job-1/result"), paths)
         self.assertTrue(all(token == GRID_TOKEN for _, _, token, _ in grid.requests))
 
+    def test_math_v1_nested_metrics_preserved_over_http(self):
+        grid = FakeGrid()
+        metrics = {"per_symbol": {"BTCUSDT": {
+            "strategy_fingerprint": "c" * 64, "output_sha256": "d" * 64,
+            "candles_processed": 1, "variants": {"base": {
+                "trades": 1, "wins": 1, "losses": 0, "gross_pnl": "0.1234567890123456789",
+                "fees": "0.0000000000000000001", "net_pnl": "0.1234567890123456788",
+                "return_on_capital": "0.0001234567890123456788"}}}}}
+        grid.overrides[("GET", "/compute/jobs/job-1/result")] = (
+            200, {"result": {**RESULT, "metrics": metrics}})
+        with grid.serve(), terminan() as (client, _):
+            status, body, _ = client.get("/api/compute/jobs/job-1/result")
+        self.assertEqual((status, body["state"]), (200, "OK"))
+        self.assertEqual(body["data"]["metrics"], metrics)
+        self.assertFalse(body["data"]["trading_authorized"])
+        self.assertFalse(body["data"]["execution_authority"])
+
+    def test_math_v1_nested_metrics_invalid_rejected_over_http(self):
+        grid = FakeGrid()
+        invalid = [
+            {"per_symbol": []},
+            {"per_symbol": {"BTCUSDT": {"strategy_fingerprint": "not-a-digest"}}},
+            {"per_symbol": {"BTCUSDT": {"strategy_fingerprint": "c" * 64,
+                "output_sha256": "d" * 64, "candles_processed": True}}},
+            {"per_symbol": {"BTCUSDT": {"strategy_fingerprint": "c" * 64,
+                "output_sha256": "d" * 64, "variants": {"base": {
+                    "trades": 1, "wins": 0, "losses": 1, "gross_pnl": "1",
+                    "fees": "0", "net_pnl": "NaN"}}}}},
+        ]
+        with grid.serve(), terminan() as (client, _):
+            for metrics in invalid:
+                with self.subTest(metrics=metrics):
+                    grid.overrides[("GET", "/compute/jobs/job-1/result")] = (
+                        200, {"result": {**RESULT, "metrics": metrics}})
+                    status, body, _ = client.get("/api/compute/jobs/job-1/result")
+                    self.assertEqual((status, body["state"], body["data"]),
+                                     (200, "UNAVAILABLE", None))
+
     def test_not_configured_without_network(self):
         with mock.patch.dict(os.environ, {"TERMINAN_GRID_URL": ""}), \
                 mock.patch("terminan.data.http.client.HTTPConnection") as conn:
