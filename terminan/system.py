@@ -14,6 +14,7 @@ Compute-job routes follow the r73 cross-module contract (Grid
 ``/compute/jobs``; results ``math.backtest.result.v1`` produced by Math).
 """
 import json
+import math
 import re
 from urllib.parse import quote
 
@@ -225,6 +226,63 @@ def job(job_id):
     return _view("grid:/compute/jobs/{job_id}", read)
 
 
+_METRIC_DECIMAL = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+_METRIC_DIGEST = re.compile(r"[0-9a-f]{64}")
+_VARIANT_COUNTS = ("trades", "wins", "losses")
+_VARIANT_MONEY = ("gross_pnl", "fees", "net_pnl", "return_on_capital")
+
+
+def _metric_count(value):
+    if type(value) is not int or not 0 <= value <= 2**53 - 1:
+        raise ContractError("metric count")
+    return value
+
+
+def _metric_digest(value):
+    if type(value) is not str or not _METRIC_DIGEST.fullmatch(value):
+        raise ContractError("metric digest")
+    return value
+
+
+def _per_symbol_metrics(value):
+    """Project Math's existing v1 result; never compute or coerce money."""
+    if type(value) is not dict or len(value) > 100:
+        raise ContractError("per_symbol metrics")
+    out = {}
+    remaining = MAX_METRICS
+    for symbol, row in value.items():
+        if (type(symbol) is not str or not data.SYMBOL.fullmatch(symbol)
+                or type(row) is not dict):
+            raise ContractError("symbol metrics")
+        entry = {key: _metric_digest(row.get(key))
+                 for key in ("strategy_fingerprint", "output_sha256")}
+        if "candles_processed" in row:
+            entry["candles_processed"] = _metric_count(row["candles_processed"])
+        if "variants" in row:
+            variants = row["variants"]
+            if type(variants) is not dict or len(variants) > remaining:
+                raise ContractError("variant metrics")
+            remaining -= len(variants)
+            entry["variants"] = {}
+            for name, metrics in variants.items():
+                if (type(name) is not str or not 1 <= len(name) <= 128
+                        or type(metrics) is not dict):
+                    raise ContractError("variant metrics")
+                projected = {key: _metric_count(metrics.get(key))
+                             for key in _VARIANT_COUNTS}
+                for key in _VARIANT_MONEY:
+                    if key == "return_on_capital" and key not in metrics:
+                        continue
+                    amount = metrics.get(key)
+                    if (type(amount) is not str or len(amount) > MAX_TEXT
+                            or not _METRIC_DECIMAL.fullmatch(amount)):
+                        raise ContractError("decimal metric")
+                    projected[key] = amount
+                entry["variants"][name] = projected
+        out[symbol] = entry
+    return out
+
+
 def _metrics(value):
     if type(value) is not dict or len(value) > MAX_METRICS:
         raise ContractError("metrics")
@@ -232,9 +290,17 @@ def _metrics(value):
     for key, item in value.items():
         if type(key) is not str:
             raise ContractError("metric key")
-        if item is None or type(item) in (bool, int, float, str):
-            out[key[:128]] = _scalar(item)
-        # Nested metric structures are not rendered by Terminan; skip them.
+        if key == "per_symbol":
+            out[key] = _per_symbol_metrics(item)
+        elif item is None or type(item) in (bool, int, float, str):
+            if type(item) is float and not math.isfinite(item):
+                raise ContractError("nonfinite metric")
+            # Refuse collisions caused by legacy key truncation.
+            short_key = key[:128]
+            if short_key in out:
+                raise ContractError("duplicate projected metric")
+            out[short_key] = _scalar(item)
+        # Unknown nested metric extensions remain unrendered.
     return out
 
 

@@ -42,8 +42,19 @@ async function showResult(id){
   try{const v=await getJSON('/api/compute/jobs/'+encodeURIComponent(id)+'/result');
     if(v.state!=='OK'){out.textContent='Результат недоступен: '+stateText(v);return}
     const d=v.data;out.replaceChildren();const t=document.createElement('table');
-    [['Задача',d.job_id],['Статус',d.status],['Ошибка',d.error],['Сделок',d.trades],['Версия Math',d.math_version],['request_sha256',d.request_sha256]].concat(Object.entries(d.metrics).map(([k,v])=>['метрика: '+k,v])).forEach(([k,v])=>{const tr=document.createElement('tr');td(tr,k);td(tr,v);t.append(tr)});
-    out.append(t)}
+    [['Задача',d.job_id],['Статус',d.status],['Ошибка',d.error],['Сделок',d.trades],['Версия Math',d.math_version],['request_sha256',d.request_sha256]].concat(Object.entries(d.metrics).filter(([k])=>k!=='per_symbol').map(([k,v])=>['метрика: '+k,v])).forEach(([k,v])=>{const tr=document.createElement('tr');td(tr,k);td(tr,v);t.append(tr)});
+    out.append(t);
+    const symbols=d.metrics.per_symbol;
+    if(symbols){for(const [symbol,entry] of Object.entries(symbols)){
+      const heading=document.createElement('h3');heading.textContent=symbol;out.append(heading);
+      const table=document.createElement('table');
+      for(const [key,value] of Object.entries(entry)){if(key==='variants')continue;const row=document.createElement('tr');td(row,key);td(row,value);table.append(row)}
+      for(const [name,metrics] of Object.entries(entry.variants||{})){
+        for(const [key,value] of Object.entries(metrics)){const row=document.createElement('tr');td(row,name+' / '+key);td(row,value);table.append(row)}
+      }
+      out.append(table);
+    }}
+    const equity=document.createElement('p');equity.className='muted';equity.textContent='Equity: недоступно (Math v1 не предоставляет временной ряд).';out.append(equity)}
   catch(err){out.textContent='Результат недоступен: '+err.message}}
 async function refreshJobs(){
   try{const v=await getJSON('/api/compute/jobs?limit=50');e('jobs').replaceChildren();
