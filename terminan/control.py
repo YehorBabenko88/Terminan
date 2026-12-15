@@ -103,7 +103,14 @@ def audit(entry):
     with _audit_lock:
         fd = os.open(path, flags, 0o600)
         try:
-            os.write(fd, line)
+            # os.write may write only part of the line; finish it, and treat
+            # zero progress as an unavailable audit log (no dispatch follows).
+            view = memoryview(line)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("audit log write made no progress")
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)

@@ -472,6 +472,26 @@ class ControlTests(unittest.TestCase):
         self.assertEqual((status_code, body), (503, {"error": "AUDIT_LOG_UNAVAILABLE"}))
         self.assertEqual(self.posts(grid), [])
 
+    def test_partial_audit_writes_are_completed(self):
+        real_write = os.write
+
+        def short_write(fd, data):
+            return real_write(fd, bytes(data[:7]))
+
+        with FakeGrid().serve(), terminan() as (client, audit):
+            with mock.patch("terminan.control.os.write", side_effect=short_write):
+                status_code, _, _ = client.control("/api/control/nodes/n1/pause")
+            self.assertEqual(status_code, 200)
+            self.assertEqual([x["event"] for x in audit_lines(audit)], ["REQUESTED", "ACCEPTED"])
+
+    def test_zero_progress_audit_write_refuses_dispatch(self):
+        grid = FakeGrid()
+        with grid.serve(), terminan() as (client, audit):
+            with mock.patch("terminan.control.os.write", return_value=0):
+                status_code, body, _ = client.control("/api/control/nodes/n1/pause")
+        self.assertEqual((status_code, body), (503, {"error": "AUDIT_LOG_UNAVAILABLE"}))
+        self.assertEqual(self.posts(grid), [])
+
     def test_audit_log_is_append_only_jsonl(self):
         with FakeGrid().serve(), terminan() as (client, audit):
             client.control("/api/control/nodes/n1/pause")
