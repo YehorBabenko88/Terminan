@@ -37,11 +37,15 @@ async function cancelJob(id){
   try{const d=await control('/api/control/jobs/'+encodeURIComponent(id)+'/cancel',{});msg.className='ok';msg.textContent='Задача '+d.job_id+': '+d.status;refreshJobs()}
   catch(err){msg.className='bad';msg.textContent='Отмена не выполнена: '+err.message}}
 function ctlButton(cell,label,handler,danger){const b=document.createElement('button');b.textContent=label;b.className='ctl'+(danger?' danger':'');b.disabled=!controlEnabled;b.onclick=handler;cell.append(b)}
+let jobsEpoch=0,resultEpoch=0,selectedResultId=null;
+function invalidateResult(message){++resultEpoch;selectedResultId=null;e('result').textContent=message}
 async function showResult(id){
+  const epoch=++resultEpoch;selectedResultId=id;
   const out=e('result');out.textContent='Загрузка…';
   try{const v=await getJSON('/api/compute/jobs/'+encodeURIComponent(id)+'/result');
+    if(epoch!==resultEpoch)return;
     if(v.state!=='OK'){out.textContent='Результат недоступен: '+stateText(v);return}
-    const d=v.data;out.replaceChildren();const t=document.createElement('table');
+    const d=v.data;if(d.job_id!==id)throw Error('Несовпадение идентификатора задачи');out.replaceChildren();const t=document.createElement('table');
     [['Задача',d.job_id],['Статус',d.status],['Ошибка',d.error],['Сделок',d.trades],['Версия Math',d.math_version],['request_sha256',d.request_sha256]].concat(Object.entries(d.metrics).filter(([k])=>k!=='per_symbol').map(([k,v])=>['метрика: '+k,v])).forEach(([k,v])=>{const tr=document.createElement('tr');td(tr,k);td(tr,v);t.append(tr)});
     out.append(t);
     const symbols=d.metrics.per_symbol;
@@ -55,13 +59,15 @@ async function showResult(id){
       out.append(table);
     }}
     const equity=document.createElement('p');equity.className='muted';equity.textContent='Equity: недоступно (Math v1 не предоставляет временной ряд).';out.append(equity)}
-  catch(err){out.textContent='Результат недоступен: '+err.message}}
+  catch(err){if(epoch===resultEpoch)out.textContent='Результат недоступен: '+err.message}}
 async function refreshJobs(){
-  try{const v=await getJSON('/api/compute/jobs?limit=50');e('jobs').replaceChildren();
-    if(v.state!=='OK'){e('jobsmsg').textContent=stateText(v);return}
+  const epoch=++jobsEpoch;e('jobs').replaceChildren();e('jobsmsg').textContent='Загрузка…';
+  try{const v=await getJSON('/api/compute/jobs?limit=50');if(epoch!==jobsEpoch)return;e('jobs').replaceChildren();
+    if(v.state!=='OK'){e('jobsmsg').textContent=stateText(v);invalidateResult('Результат недоступен: '+stateText(v));return}
+    if(selectedResultId!==null&&!v.data.some(j=>j.job_id===selectedResultId&&j.result_available===true))invalidateResult('Результат больше не доступен');
     e('jobsmsg').textContent=v.data.length?'':'Задач нет';
-    v.data.forEach(j=>{const row=document.createElement('tr');td(row,j.job_id);td(row,j.status);const rq=j.request||{};td(row,rq.strategy_id?rq.strategy_id+' '+(rq.strategy_version||''):null);td(row,rq.symbols?rq.symbols.join(', '):null);td(row,j.node_id);td(row,j.attempts);td(row,j.updated_at||j.created_at);const act=td(row,'');act.textContent='';const rb=document.createElement('button');rb.textContent='Результат';rb.disabled=j.result_available!==true;rb.title=j.result_available===false?'Результат ещё недоступен':j.result_available===true?'':'Доступность результата неизвестна';rb.onclick=()=>{if(j.result_available===true)showResult(j.job_id)};act.append(rb);ctlButton(act,'Отменить',()=>cancelJob(j.job_id),true);e('jobs').append(row)})}
-  catch(err){e('jobs').replaceChildren();e('jobsmsg').textContent='Задачи недоступны: '+err.message}}
+    v.data.forEach(j=>{const row=document.createElement('tr');td(row,j.job_id);td(row,j.status);const rq=j.request||{};td(row,rq.strategy_id?rq.strategy_id+' '+(rq.strategy_version||''):null);td(row,rq.symbols?rq.symbols.join(', '):null);td(row,j.node_id);td(row,j.attempts);td(row,j.updated_at||j.created_at);const act=td(row,'');act.textContent='';const rb=document.createElement('button');rb.textContent='Результат';rb.disabled=j.result_available!==true;rb.title=j.result_available===false?'Результат ещё недоступен':j.result_available===true?'':'Доступность результата неизвестна';rb.onclick=()=>{if(epoch===jobsEpoch&&j.result_available===true)showResult(j.job_id)};act.append(rb);ctlButton(act,'Отменить',()=>{if(epoch===jobsEpoch)cancelJob(j.job_id)},true);e('jobs').append(row)})}
+  catch(err){if(epoch!==jobsEpoch)return;e('jobs').replaceChildren();e('jobsmsg').textContent='Задачи недоступны: '+err.message;invalidateResult('Результат недоступен')}}
 async function refreshSystem(){
   const views=[['health','/api/grid/health',d=>[['ok',d.ok],['service',d.service],['runtime_state',d.runtime_state]]],
     ['lifecycle','/api/grid/lifecycle',d=>[['phase',d.phase],['completed',d.completed.join(', ')],['capabilities',Object.entries(d.capabilities).map(([k,v])=>k+'='+v).join(', ')],['updated_at',d.updated_at]]],
