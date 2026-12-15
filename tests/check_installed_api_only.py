@@ -17,9 +17,21 @@ import threading
 import unittest
 from unittest.mock import patch
 
-FOREIGN = frozenset({"market_compute_api", "market_profile_math", "math_backtest",
-                     "math_paper", "math_research", "grid", "unified_system",
-                     "strattester", "meta_analyse"})
+# Root modules from pinned Math and Grid package manifests, plus legacy peers.
+# Update this inventory when the admitted peer artifact package roster changes.
+FOREIGN = frozenset({
+    "math_backtest", "math_paper", "math_research", "market_data",
+    "financial_structure", "full_operation_v16", "funding_oracles",
+    "history_causal", "history_contract", "history_graph_core", "history_metric_core",
+    "history_nonlinear", "history_pearson", "history_scientific_worker", "history_spherical",
+    "history_statistics", "history_stochastic", "history_timed_worker", "history_timeseries",
+    "history_topology", "history_worker", "market_compute_api", "market_math",
+    "market_profile_math", "market_math_crossing", "market_math_l2_absorption",
+    "market_math_wall_tracker", "math_resource_budget", "math_universe_diagnostics",
+    "math_universe_research_engine", "math_universe_research_kernel", "meta_admission_v18",
+    "numerical_sdk", "orderflow_metrics", "research_ml", "research_ml_market_features",
+    "structural_diagnostics", "grid", "unified_system", "strattester", "meta_analyse",
+})
 
 
 def foreign_imports(source):
@@ -40,6 +52,22 @@ class ScannerTests(unittest.TestCase):
 
     def test_stdlib_and_relative_imports_allowed(self):
         self.assertEqual(foreign_imports("import math\nfrom . import grid\nfrom .math_backtest import view\n"), [])
+
+
+    def test_pinned_peer_roots_detected(self):
+        source = ("import market_data.cli as md\n"
+                  "from market_math import price_bucket\n"
+                  "from history_scientific_worker import main\n"
+                  "import numerical_sdk, research_ml_market_features\n"
+                  "from math_resource_budget import BudgetCounter\n")
+        self.assertEqual(foreign_imports(source), [
+            (1, "market_data.cli"), (2, "market_math"), (3, "history_scientific_worker"),
+            (4, "numerical_sdk"), (4, "research_ml_market_features"),
+            (5, "math_resource_budget"),
+        ])
+
+    def test_relative_peer_named_modules_still_allowed(self):
+        self.assertEqual(foreign_imports("from .market_data import view\nfrom . import numerical_sdk\n"), [])
 
 
 class InstalledOnly(unittest.TestCase):
