@@ -61,12 +61,12 @@ async function showResult(id){
     const equity=document.createElement('p');equity.className='muted';equity.textContent='Equity: недоступно (Math v1 не предоставляет временной ряд).';out.append(equity)}
   catch(err){if(epoch===resultEpoch)out.textContent='Результат недоступен: '+err.message}}
 async function refreshJobs(){
-  const epoch=++jobsEpoch;
+  const epoch=++jobsEpoch;e('jobs').replaceChildren();e('jobsmsg').textContent='Загрузка…';
   try{const v=await getJSON('/api/compute/jobs?limit=50');if(epoch!==jobsEpoch)return;e('jobs').replaceChildren();
     if(v.state!=='OK'){e('jobsmsg').textContent=stateText(v);invalidateResult('Результат недоступен: '+stateText(v));return}
     if(selectedResultId!==null&&!v.data.some(j=>j.job_id===selectedResultId&&j.result_available===true))invalidateResult('Результат больше не доступен');
     e('jobsmsg').textContent=v.data.length?'':'Задач нет';
-    v.data.forEach(j=>{const row=document.createElement('tr');td(row,j.job_id);td(row,j.status);const rq=j.request||{};td(row,rq.strategy_id?rq.strategy_id+' '+(rq.strategy_version||''):null);td(row,rq.symbols?rq.symbols.join(', '):null);td(row,j.node_id);td(row,j.attempts);td(row,j.updated_at||j.created_at);const act=td(row,'');act.textContent='';const rb=document.createElement('button');rb.textContent='Результат';rb.disabled=j.result_available!==true;rb.title=j.result_available===false?'Результат ещё недоступен':j.result_available===true?'':'Доступность результата неизвестна';rb.onclick=()=>{if(j.result_available===true)showResult(j.job_id)};act.append(rb);ctlButton(act,'Отменить',()=>cancelJob(j.job_id),true);e('jobs').append(row)})}
+    v.data.forEach(j=>{const row=document.createElement('tr');td(row,j.job_id);td(row,j.status);const rq=j.request||{};td(row,rq.strategy_id?rq.strategy_id+' '+(rq.strategy_version||''):null);td(row,rq.symbols?rq.symbols.join(', '):null);td(row,j.node_id);td(row,j.attempts);td(row,j.updated_at||j.created_at);const act=td(row,'');act.textContent='';const rb=document.createElement('button');rb.textContent='Результат';rb.disabled=j.result_available!==true;rb.title=j.result_available===false?'Результат ещё недоступен':j.result_available===true?'':'Доступность результата неизвестна';rb.onclick=()=>{if(epoch===jobsEpoch&&j.result_available===true)showResult(j.job_id)};act.append(rb);ctlButton(act,'Отменить',()=>{if(epoch===jobsEpoch)cancelJob(j.job_id)},true);e('jobs').append(row)})}
   catch(err){if(epoch!==jobsEpoch)return;e('jobs').replaceChildren();e('jobsmsg').textContent='Задачи недоступны: '+err.message;invalidateResult('Результат недоступен')}}
 async function refreshSystem(){
   const views=[['health','/api/grid/health',d=>[['ok',d.ok],['service',d.service],['runtime_state',d.runtime_state]]],
