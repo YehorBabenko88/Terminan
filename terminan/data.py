@@ -11,6 +11,7 @@ says ``NOT_CONFIGURED``.
 """
 import http.client
 import json
+import math
 import os
 import re
 from decimal import Decimal, InvalidOperation
@@ -89,10 +90,10 @@ def _grid_request(method, target, payload=None, max_bytes=MAX_RESPONSE_BYTES):
             raise GridUnavailable(f"Grid answered HTTP {response.status}")
         if len(raw) > max_bytes:
             raise GridUnavailable("Grid response too large")
-        result = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+        result = _decode_response(raw)
     except GridUnavailable:
         raise
-    except (OSError, http.client.HTTPException, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, http.client.HTTPException, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise GridUnavailable(type(exc).__name__) from None
     finally:
         conn.close()
@@ -120,8 +121,8 @@ def grid_get(path, **params):
             raise GridUnavailable(f"Grid answered HTTP {response.status}")
         if len(raw) > MAX_RESPONSE_BYTES:
             raise GridUnavailable("Grid response too large")
-        body = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
-    except (OSError, http.client.HTTPException, UnicodeDecodeError, ValueError) as exc:
+        body = _decode_response(raw)
+    except (OSError, http.client.HTTPException, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise GridUnavailable(type(exc).__name__) from None
     finally:
         conn.close()
@@ -144,6 +145,36 @@ def grid_call(method, path, payload=None, max_bytes=MAX_RESPONSE_BYTES, **params
 
 def _reject_constant(_value):
     raise ValueError("non-finite number in Grid response")
+
+
+def _decode_response(raw):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate key in Grid response")
+            result[key] = value
+        return result
+
+    def finite(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("non-finite number in Grid response")
+        return number
+
+    document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                          parse_float=finite, parse_constant=_reject_constant)
+    # Limit nesting independently of the Python decoder's recursion behavior.
+    pending = [(document, 0)]
+    while pending:
+        value, depth = pending.pop()
+        if depth > 128:
+            raise ValueError("excessive nesting in Grid response")
+        if isinstance(value, dict):
+            pending.extend((child, depth + 1) for child in value.values())
+        elif isinstance(value, list):
+            pending.extend((child, depth + 1) for child in value)
+    return document
 
 
 def _list(body, key):
