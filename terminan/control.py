@@ -157,20 +157,9 @@ def read_body(headers, rfile):
 
 
 def parse_json(raw):
-    def unique(pairs):
-        out = {}
-        for key, value in pairs:
-            if key in out:
-                raise ValueError("duplicate key")
-            out[key] = value
-        return out
-
-    def no_constant(_):
-        raise ValueError("non-finite number")
     try:
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
-                           parse_constant=no_constant)
-    except (UnicodeError, ValueError):
+        value = data._decode_response(raw)
+    except (UnicodeError, ValueError, RecursionError):
         raise ControlRefused(400, "INVALID_JSON") from None
     if type(value) is not dict:
         raise ControlRefused(400, "JSON_OBJECT_REQUIRED")
