@@ -173,3 +173,54 @@ jobs:
             exit 1
           fi
           node --test tests/browser/test_grid_source.cjs
+
+  canonical-wheel:
+    # Canonical initial build cohort (MASTER r87): Ubuntu 24.04 x86_64 CPython 3.13.
+    # Publishes the exact Terminan wheel bytes and a receipt; build bytes only, not
+    # API isolation or release qualification.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build, receipt and verify the Terminan wheel
+        shell: bash
+        env:
+          SOURCE_DATE_EPOCH: '315532800'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -m pip install --no-deps --only-binary=:all: setuptools==80.9.0 wheel==0.45.1
+          python -m pip wheel --no-deps --no-build-isolation --no-index -w "$RUNNER_TEMP/terminan-wheel" .
+          python - <<'PY'
+          import hashlib,importlib.metadata,json,os,pathlib,platform,subprocess,sys
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'terminan-wheel'
+          wheels=sorted(d.glob('*.whl'));assert len(wheels)==1,'ONE_WHEEL_REQUIRED'
+          w=wheels[0];rel=platform.freedesktop_os_release()
+          assert (rel.get('ID'),rel.get('VERSION_ID'),platform.machine(),sys.version_info[:2])==('ubuntu','24.04','x86_64',(3,13)),'CANONICAL_BUILD_PLATFORM'
+          git=lambda a:subprocess.check_output(['git','rev-parse',a],text=True).strip()
+          receipt=dict(schema='terminan.canonical-wheel.v1',head=git('HEAD'),tree=git('HEAD^{tree}'),filename=w.name,
+                       bytes=w.stat().st_size,sha256=hashlib.sha256(w.read_bytes()).hexdigest(),
+                       pyproject_sha256=hashlib.sha256(pathlib.Path('pyproject.toml').read_bytes()).hexdigest(),
+                       source_date_epoch=os.environ['SOURCE_DATE_EPOCH'],python=sys.version.split()[0],
+                       platform=platform.platform(),image_os=os.environ.get('ImageOS'),image_version=os.environ.get('ImageVersion'),
+                       pip=importlib.metadata.version('pip'),setuptools=importlib.metadata.version('setuptools'),
+                       wheel=importlib.metadata.version('wheel'),run=os.environ['GITHUB_RUN_ID'],
+                       attempt=os.environ['GITHUB_RUN_ATTEMPT'],job=os.environ['GITHUB_JOB'],scope='BUILD_BYTES_ONLY')
+          (d/'terminan-wheel-receipt.json').write_text(json.dumps(receipt,sort_keys=True,indent=2)+'\n',encoding='utf-8')
+          print(json.dumps(receipt,sort_keys=True))
+          PY
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/python" -m pip install --no-deps --no-index "$RUNNER_TEMP"/terminan-wheel/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/clean/bin/python" -I -c "import importlib.metadata as m,pathlib,sysconfig,terminan;assert m.version('unified-terminan');assert pathlib.Path(terminan.__file__).resolve().is_relative_to(pathlib.Path(sysconfig.get_path('purelib')).resolve())"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: terminan-wheel-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/terminan-wheel/*.whl
+            ${{ runner.temp }}/terminan-wheel/terminan-wheel-receipt.json
+          if-no-files-found: error
