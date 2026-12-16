@@ -42,9 +42,6 @@ class Handler(BaseHTTPRequestHandler):
         return self._paper_replay(url)
 
     def _paper_replay(self, url):
-        from .paper import replay_paper
-        from json import JSONDecodeError
-
         if url.path != "/api/paper/replay" or url.query:
             return self.send_error(404)
         status, result = 400, {"error": "INVALID_OFFLINE_REPLAY"}
@@ -67,22 +64,15 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(int(length))
             if len(raw) != int(length):
                 raise ValueError("incomplete offline request")
-            def unique_pairs(pairs):
-                result = {}
-                for key, value in pairs:
-                    if key in result:
-                        raise ValueError("duplicate JSON key")
-                    result[key] = value
-                return result
-            request = json.loads(
-                raw.decode("utf-8"), object_pairs_hook=unique_pairs,
-                parse_constant=lambda _: (_ for _ in ()).throw(
-                    ValueError("non-finite JSON number")))
+            request = data._decode_response(raw)
+            if type(request) is not dict:
+                raise ValueError("JSON object required")
+            from .paper import replay_paper
             result = replay_paper(request)
             status = 200
         except ImportError:
             status, result = 503, {"error": "MATH_SDK_UNAVAILABLE"}
-        except (ValueError, UnicodeError, JSONDecodeError):
+        except (ValueError, UnicodeError, RecursionError):
             pass  # Never leak input or internal errors.
         except Exception:
             status, result = 503, {"error": "OFFLINE_REPLAY_UNAVAILABLE"}
