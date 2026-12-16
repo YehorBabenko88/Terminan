@@ -20,11 +20,11 @@ function meter(cell,v){if(v===null)return;const b=document.createElement('div');
 function dl(id,pairs){const box=e(id);box.replaceChildren();pairs.forEach(([k,v])=>{const dt=document.createElement('dt');dt.textContent=k;const dd=document.createElement('dd');dd.textContent=v==null?'—':(typeof v==='object'?JSON.stringify(v):String(v));box.append(dt,dd)})}
 function stateText(view){return view.state==='NOT_CONFIGURED'?'Grid не настроен':'Источник недоступен'}
 async function getJSON(path){const r=await fetch(path,{cache:'no-store'});const d=await r.json();if(!r.ok)throw Error(d.error||'Источник недоступен');return d}
-async function control(path,body){
+async function control(path,body,{raw=false}={}){
   const token=e('optoken').value;
   if(!controlEnabled)throw Error('Управление выключено');
   if(!token)throw Error('Введите токен оператора');
-  const r=await fetch(path,{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json','X-Terminan-Control':'1','X-Terminan-Operator-Token':token},body:JSON.stringify(body)});
+  const r=await fetch(path,{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json','X-Terminan-Control':'1','X-Terminan-Operator-Token':token},body:raw?body:JSON.stringify(body)});
   const d=await r.json();if(!r.ok)throw Error(d.error||('HTTP '+r.status));return d}
 async function nodeAction(id,action){
   const msg=e('controlmsg');
@@ -79,7 +79,7 @@ async function refreshControl(){
   catch{controlEnabled=false;e('controlstate').textContent='Неизвестно'}
   document.querySelectorAll('button.ctl').forEach(b=>b.disabled=!controlEnabled)}
 async function refreshNodes(){try{const d=await getJSON('/api/monitor');e('error').textContent='';e('online').textContent=d.online;e('total').textContent=d.total;e('symbols').textContent=d.nodes.reduce((s,n)=>s+n.assigned_symbols,0);e('source').textContent=d.source;e('nodes').replaceChildren();d.nodes.forEach(n=>{const row=document.createElement('tr');td(row,n.hostname||n.node_id);const status=td(row,n.online?'Онлайн':'Нет сигнала');status.className=n.online?'ok':'bad';meter(td(row,pct(n.cpu_pct)),n.cpu_pct);meter(td(row,pct(n.ram_pct)),n.ram_pct);td(row,n.disk_free_bytes===null?'нет данных':(n.disk_free_bytes/1073741824).toFixed(1)+' GiB');td(row,String(n.assigned_symbols));td(row,n.age_seconds===null?'нет данных':n.age_seconds+' с назад');const act=td(row,'');act.textContent='';ctlButton(act,'Пауза',()=>nodeAction(n.node_id,'pause'));ctlButton(act,'Продолжить',()=>nodeAction(n.node_id,'resume'));ctlButton(act,'Перезапуск',()=>nodeAction(n.node_id,'restart'),true);e('nodes').append(row)});if(!d.nodes.length)e('error').textContent='В Grid пока нет записей об узлах'}catch(err){e('error').textContent='Мониторинг недоступен: '+err.message;e('online').textContent='—';e('total').textContent='—';e('symbols').textContent='—';e('nodes').replaceChildren()}}
-e('jobsubmit').onclick=async()=>{const msg=e('controlmsg');try{const body=JSON.parse(e('jobrequest').value);const d=await control('/api/control/jobs',body);msg.className='ok';msg.textContent='Задача поставлена: '+d.job_id+' ('+d.status+')';refreshJobs()}catch(err){msg.className='bad';msg.textContent='Задача не отправлена: '+err.message}};
+e('jobsubmit').onclick=async()=>{const msg=e('controlmsg');try{const body=e('jobrequest').value;const d=await control('/api/control/jobs',body,{raw:true});msg.className='ok';msg.textContent='Задача поставлена: '+d.job_id+' ('+d.status+')';refreshJobs()}catch(err){msg.className='bad';msg.textContent='Задача не отправлена: '+err.message}};
 async function refresh(){await refreshControl();await refreshNodes();await refreshSystem();await refreshJobs()}
 e('reload').onclick=refresh;refresh();setInterval(refresh,15000)
 </script></html>
