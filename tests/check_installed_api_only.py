@@ -1,11 +1,18 @@
-"""Explicit r81 gate: run with clean installed Terminan, no sibling wheel.
+"""Explicit r83 gate: clean installed Terminan, peer wheels as files only.
 
 python -I tests/check_installed_api_only.py WebIsolationTests
 python -I tests/check_installed_api_only.py CompanionIsolationTests
+Set MATH_S_PEER_WHEELS to a JSON object keyed by math-sdk and market-data,
+with path and sha256 for each independently admitted wheel. Do not install them.
+Run PinnedWheelTests to check the actual wheel inventory before isolation tests.
 The latter requires installed companion extras. No provider fixture or fallback.
 An admitted remote Math API needs a separate exact-provider acceptance test.
 """
 import ast
+import csv
+from email.parser import Parser
+import hashlib
+import io
 import http.client
 from importlib import import_module, metadata, util
 import json
@@ -14,44 +21,108 @@ from pathlib import Path
 import sys
 import sysconfig
 import threading
+import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
-# Root modules from pinned Math and Grid package manifests, plus legacy peers.
-# Update this inventory when the admitted peer artifact package roster changes.
-FOREIGN = frozenset({
-    "math_backtest", "math_paper", "math_research", "market_data",
-    "financial_structure", "full_operation_v16", "funding_oracles",
-    "history_causal", "history_contract", "history_graph_core", "history_metric_core",
-    "history_nonlinear", "history_pearson", "history_scientific_worker", "history_spherical",
-    "history_statistics", "history_stochastic", "history_timed_worker", "history_timeseries",
-    "history_topology", "history_worker", "market_compute_api", "market_math",
-    "market_profile_math", "market_math_crossing", "market_math_l2_absorption",
-    "market_math_wall_tracker", "math_resource_budget", "math_universe_diagnostics",
-    "math_universe_research_engine", "math_universe_research_kernel", "meta_admission_v18",
-    "numerical_sdk", "orderflow_metrics", "research_ml", "research_ml_market_features",
-    "structural_diagnostics", "grid", "unified_system", "strattester", "meta_analyse",
-})
+# Legacy peer roots that need not occur in the current peer wheels.
+LEGACY_FOREIGN = frozenset({"grid", "unified_system", "strattester", "meta_analyse"})
 
 
-def foreign_imports(source):
+def _import_roots(paths):
+    roots = set()
+    for path in paths:
+        parts = path.split("/")
+        if parts[0].endswith(".dist-info"):
+            continue
+        if parts[0].endswith(".data"):
+            if len(parts) < 3 or parts[1] not in {"purelib", "platlib"}:
+                continue
+            parts = parts[2:]
+        if parts[-1].endswith(".pth"):
+            raise AssertionError(f"Unsupported import-path hook: {path}")
+        if not parts[-1].endswith((".py", ".pyc", ".so", ".pyd")):
+            continue
+        root = parts[0] if len(parts) > 1 else parts[0].split(".")[0]
+        if root.isidentifier():
+            roots.add(root)
+    return frozenset(roots)
+
+
+def wheel_roots(path, digest, distribution):
+    # The caller supplies the independently admitted wheel-byte lock, not a
+    # digest computed on the fly from an untrusted replacement wheel.
+    raw = Path(path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise AssertionError(f"Wheel SHA256 mismatch: {distribution}")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        paths = [p for p in archive.namelist() if not p.endswith("/")]
+        if len(paths) != len(set(paths)) or any(
+            "\\" in p or any(part in {"", ".", ".."} for part in p.split("/"))
+            for p in paths
+        ):
+            raise AssertionError("Invalid or duplicate wheel path")
+        records = [p for p in paths if p.endswith(".dist-info/RECORD") and p.count("/") == 1]
+        if len(records) != 1:
+            raise AssertionError("Expected exactly one wheel RECORD")
+        prefix = records[0].rsplit("/", 1)[0] + "/"
+        name = Parser().parsestr(archive.read(prefix + "METADATA").decode("utf-8"))["Name"]
+        if not name or name.lower().replace("_", "-") != distribution:
+            raise AssertionError(f"Unexpected wheel distribution: {name}")
+        rows = list(csv.reader(io.StringIO(archive.read(records[0]).decode("utf-8"))))
+        if any(len(row) != 3 for row in rows):
+            raise AssertionError("Malformed wheel RECORD")
+        listed = [row[0] for row in rows]
+        if len(listed) != len(set(listed)) or set(listed) != set(paths):
+            raise AssertionError("Wheel RECORD does not match archive files")
+        roots = _import_roots(listed)
+        if not roots or roots != _import_roots(paths):
+            raise AssertionError("Wheel import inventory mismatch")
+        top = prefix + "top_level.txt"
+        if top in paths:
+            declared = frozenset(archive.read(top).decode("utf-8").split())
+            if declared != roots:
+                raise AssertionError("Wheel top_level does not match RECORD import roots")
+        return roots
+
+
+def foreign_inventory(wheels):
+    if set(wheels) != {"math-sdk", "market-data"}:
+        raise AssertionError("Require both pinned Math and Grid wheels")
+    roots = set(LEGACY_FOREIGN)
+    for distribution, pin in wheels.items():
+        roots.update(wheel_roots(pin["path"], pin["sha256"], distribution))
+    return frozenset(roots)
+
+
+def pinned_foreign():
+    lock = os.environ.get("MATH_S_PEER_WHEELS")
+    if not lock:
+        raise AssertionError("MATH_S_PEER_WHEELS is required; no static fallback")
+    return foreign_inventory(json.loads(lock))
+
+
+def foreign_imports(source, foreign):
     found = []
     for node in ast.walk(ast.parse(source)):
         names = ([a.name for a in node.names] if isinstance(node, ast.Import)
                  else [node.module] if isinstance(node, ast.ImportFrom)
                  and node.level == 0 and node.module else [])
         found.extend((node.lineno, name) for name in names
-                     if name.split(".")[0] in FOREIGN)
+                     if name.split(".")[0] in foreign)
     return sorted(found)
 
 
 class ScannerTests(unittest.TestCase):
     def test_lazy_and_aliased_imports_detected(self):
-        self.assertEqual(foreign_imports("import grid.api as g\ndef f():\n    from market_compute_api import compute_batch\n"),
+        self.assertEqual(foreign_imports("import grid.api as g\ndef f():\n    from market_compute_api import compute_batch\n",
+                                         LEGACY_FOREIGN | {"market_compute_api"}),
                          [(1, "grid.api"), (3, "market_compute_api")])
 
     def test_stdlib_and_relative_imports_allowed(self):
-        self.assertEqual(foreign_imports("import math\nfrom . import grid\nfrom .math_backtest import view\n"), [])
+        self.assertEqual(foreign_imports("import math\nfrom . import grid\nfrom .math_backtest import view\n",
+                                         LEGACY_FOREIGN | {"math_backtest"}), [])
 
 
     def test_pinned_peer_roots_detected(self):
@@ -60,14 +131,66 @@ class ScannerTests(unittest.TestCase):
                   "from history_scientific_worker import main\n"
                   "import numerical_sdk, research_ml_market_features\n"
                   "from math_resource_budget import BudgetCounter\n")
-        self.assertEqual(foreign_imports(source), [
+        self.assertEqual(foreign_imports(source, {
+            "market_data", "market_math", "history_scientific_worker",
+            "numerical_sdk", "research_ml_market_features", "math_resource_budget",
+        }), [
             (1, "market_data.cli"), (2, "market_math"), (3, "history_scientific_worker"),
             (4, "numerical_sdk"), (4, "research_ml_market_features"),
             (5, "math_resource_budget"),
         ])
 
     def test_relative_peer_named_modules_still_allowed(self):
-        self.assertEqual(foreign_imports("from .market_data import view\nfrom . import numerical_sdk\n"), [])
+        self.assertEqual(foreign_imports("from .market_data import view\nfrom . import numerical_sdk\n",
+                                         {"market_data", "numerical_sdk"}), [])
+
+
+    def test_inventory_from_wheel_bytes_and_legacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wheels = {}
+            for distribution, module in (("math-sdk", "new_math_root"),
+                                         ("market-data", "new_grid_root")):
+                path = Path(tmp) / (distribution + ".whl")
+                prefix = distribution.replace("-", "_") + "-1.dist-info/"
+                files = {module + "/__init__.py": "", prefix + "METADATA":
+                         "Name: " + distribution + "\n", prefix + "top_level.txt": module + "\n"}
+                record = prefix + "RECORD"
+                files[record] = "".join(p + ",,\n" for p in (*files, record))
+                with zipfile.ZipFile(path, "w") as archive:
+                    for p, content in files.items():
+                        archive.writestr(p, content)
+                wheels[distribution] = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            inventory = foreign_inventory(wheels)
+            self.assertEqual(inventory, LEGACY_FOREIGN | {"new_math_root", "new_grid_root"})
+            self.assertEqual(foreign_imports("import new_grid_root\nfrom new_math_root import x\n", inventory),
+                             [(1, "new_grid_root"), (2, "new_math_root")])
+            with self.assertRaisesRegex(AssertionError, "SHA256 mismatch"):
+                wheel_roots(path, "0" * 64, distribution)
+            with zipfile.ZipFile(path, "a") as archive:
+                archive.writestr("unlisted.py", "")
+            with self.assertRaisesRegex(AssertionError, "RECORD does not match"):
+                wheel_roots(path, hashlib.sha256(path.read_bytes()).hexdigest(), distribution)
+
+    def test_missing_peer_lock_fails_closed(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(AssertionError, "MATH_S_PEER_WHEELS"):
+                pinned_foreign()
+        with self.assertRaisesRegex(AssertionError, "both pinned"):
+            foreign_inventory({})
+
+
+class PinnedWheelTests(unittest.TestCase):
+    def test_actual_peer_wheels(self):
+        inventory = pinned_foreign()
+        wheels = json.loads(os.environ["MATH_S_PEER_WHEELS"])
+        math_roots = wheel_roots(wheels["math-sdk"]["path"], wheels["math-sdk"]["sha256"], "math-sdk")
+        grid_roots = wheel_roots(wheels["market-data"]["path"], wheels["market-data"]["sha256"], "market-data")
+        self.assertTrue({"math_backtest", "math_paper", "math_research", "market_compute_api",
+                         "market_math", "history_scientific_worker", "numerical_sdk",
+                         "research_ml_market_features", "math_resource_budget"} <= math_roots)
+        self.assertIn("market_data", grid_roots)
+        self.assertEqual(inventory, LEGACY_FOREIGN | math_roots | grid_roots)
+        print("FOREIGN inventory:", json.dumps(sorted(inventory)))
 
 
 class InstalledOnly(unittest.TestCase):
@@ -75,6 +198,7 @@ class InstalledOnly(unittest.TestCase):
     def setUpClass(cls):
         if not sys.flags.isolated:
             raise AssertionError("Use python -I in a clean installed environment")
+        cls.foreign = pinned_foreign()
         cls.dist = metadata.distribution("unified-terminan")
         roots = {Path(sysconfig.get_path(key)).resolve() for key in ("purelib", "platlib")}
         cls.sources = [Path(cls.dist.locate_file(p)).resolve() for p in cls.dist.files or ()
@@ -84,7 +208,7 @@ class InstalledOnly(unittest.TestCase):
         spec = util.find_spec("terminan")
         if not spec or Path(spec.origin).resolve() not in cls.sources:
             raise AssertionError("Terminan import is not from its installed distribution")
-        leaked = sorted(name for name in FOREIGN if util.find_spec(name) is not None)
+        leaked = sorted(name for name in cls.foreign if util.find_spec(name) is not None)
         if leaked:
             raise AssertionError(f"Foreign runtime modules installed: {leaked}")
 
@@ -92,7 +216,7 @@ class InstalledOnly(unittest.TestCase):
 class WebIsolationTests(InstalledOnly):
     def test_no_static_foreign_imports_in_installed_runtime(self):
         found = [(str(p), line, name) for p in self.sources
-                 for line, name in foreign_imports(p.read_text(encoding="utf-8"))]
+                 for line, name in foreign_imports(p.read_text(encoding="utf-8"), self.foreign)]
         self.assertEqual(found, [], "Direct imports must move to the admitted service boundary")
 
     def test_peerless_http_handler_remains_read_only(self):
