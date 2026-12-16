@@ -92,6 +92,64 @@ jobs:
           python -m pip install --no-deps --target "$TERMINAN_COHORT_PATH" ./upstream/grid-sdk ./upstream/math-sdk
           python -I tests/check_installed_grid_levels.py
 
+  api-isolation-diagnostic:
+    # Tracks known r85 debt, NOT API isolation or release qualification.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: YehorBabenko88/math
+          ref: 98bebf7439778c0bb05ba973d032b8e9b6b69b90
+          path: upstream/r85-math
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: YehorBabenko88/bybit-cluster-grid
+          ref: a8a81a82eb45c3bf9369a43902dd21322199c614
+          path: upstream/r85-grid
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build source-pinned diagnostic wheels (not admitted artifacts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C upstream/r85-math rev-parse HEAD)" = 98bebf7439778c0bb05ba973d032b8e9b6b69b90
+          test "$(git -C upstream/r85-grid rev-parse HEAD)" = a8a81a82eb45c3bf9369a43902dd21322199c614
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/r85-math" ./upstream/r85-math
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/r85-grid" ./upstream/r85-grid
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/r85-term" .
+      - name: Run known-debt diagnostic in clean installed Terminan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/r85-clean"
+          clean="$RUNNER_TEMP/r85-clean/bin/python"
+          "$clean" -m pip install --no-deps "$RUNNER_TEMP"/r85-term/*.whl
+          export MATH_S_PEER_WHEELS="$(python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          pins = {}
+          for name, folder in (("math-sdk", "r85-math"), ("market-data", "r85-grid")):
+              wheel, = (root / folder).glob("*.whl")
+              pins[name] = {"path": str(wheel), "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}
+          print(json.dumps(pins))
+          PY
+          )"
+          # These hashes identify this job's own source-pinned builds only;
+          # they are NOT an independent artifact admission lock.
+          echo "DIAGNOSTIC_ONLY peer wheel digests: $MATH_S_PEER_WHEELS"
+          gate="$GITHUB_WORKSPACE/tests/check_installed_api_only.py"
+          cd "$RUNNER_TEMP"
+          "$clean" -I "$gate" ScannerTests DiagnosticInventoryTests PinnedWheelTests WebIsolationDiagnosticTests -v
+          echo "API_ISOLATION=BLOCKED; no SDK removal or release qualification"
+
+
   grid-browser:
     runs-on: ubuntu-latest
     steps:

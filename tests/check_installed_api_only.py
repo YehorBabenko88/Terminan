@@ -257,6 +257,66 @@ class WebIsolationTests(InstalledOnly):
                 thread.join(timeout=5)
 
 
+# r85 debt inventory: exact installed source path, line, module, statement.
+# This is NOT an isolation allowlist. The strict WebIsolationTests above
+# remains unchanged and must pass independently before any SDK removal.
+KNOWN_R85_IMPORTS = (
+    ("terminan/levels.py", 153, "market_compute_api", "from market_compute_api import TIMEFRAME_LEVELS_ABI, untouched_timeframe_levels"),
+    ("terminan/contracts.py", 80, "market_profile_math", "from market_profile_math import volume_profile_poc"),
+    ("terminan/paper.py", 127, "market_compute_api", "from market_compute_api import compute_batch"),
+    ("terminan/companion/liquidity.py", 5, "market_profile_math", "from market_profile_math import large_liquidity_levels"),
+    ("terminan/companion/core.py", 5, "market_profile_math", "from market_profile_math import price_bucket, volume_profile_poc, untouched_decimal_levels, flow_window_metrics, wall_turnover_ratios"),
+    ("terminan/companion/wall_tracker.py", 6, "market_profile_math", "from market_profile_math import wall_notional"),
+    ("terminan/companion/tape_velocity.py", 6, "market_profile_math", "from market_profile_math import tape_velocity_metrics"),
+    ("terminan/companion/orderflow_metrics.py", 7, "market_profile_math", "from market_profile_math import orderflow_volume_metrics"),
+    ("terminan/companion/footprint.py", 5, "market_profile_math", "from market_profile_math import price_bucket, volume_profile_poc, executed_volume_delta"),
+    ("terminan/companion/orderflow_aggregation.py", 6, "market_compute_api", "from market_compute_api import STREAM_ABI, aggregate_orderflow_stream"),
+)
+
+
+def diagnostic_inventory(root, sources, foreign):
+    found = []
+    for path in sources:
+        source = path.read_text(encoding="utf-8")
+        lines = source.splitlines()
+        for line, name in foreign_imports(source, foreign):
+            found.append((path.relative_to(root).as_posix(), line, name, lines[line - 1].strip()))
+    return found
+
+
+def require_known_debt(found):
+    if sorted(found) != sorted(KNOWN_R85_IMPORTS):
+        raise AssertionError("r85 SDK import inventory changed; review new, changed or retired sites: "
+                             + repr(sorted(found)))
+
+
+class DiagnosticInventoryTests(unittest.TestCase):
+    def test_exact_inventory_only(self):
+        require_known_debt(list(reversed(KNOWN_R85_IMPORTS)))
+        for found in (KNOWN_R85_IMPORTS[:-1],
+                      (*KNOWN_R85_IMPORTS, KNOWN_R85_IMPORTS[0]),
+                      (*KNOWN_R85_IMPORTS[:-1], ("terminan/new.py", 1, "market_data", "import market_data")),
+                      (*KNOWN_R85_IMPORTS[:-1], (*KNOWN_R85_IMPORTS[-1][:3], "from market_compute_api import other"))):
+            with self.subTest(found=found[-1]), self.assertRaisesRegex(AssertionError, "inventory changed"):
+                require_known_debt(found)
+
+    def test_inventory_detects_extra_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "test.py"
+            path.write_text("import market_data\nfrom market_compute_api import compute_batch\n", encoding="utf-8")
+            self.assertEqual(diagnostic_inventory(root, [path], {"market_data", "market_compute_api"}),
+                             [("test.py", 1, "market_data", "import market_data"),
+                              ("test.py", 2, "market_compute_api", "from market_compute_api import compute_batch")])
+
+
+class WebIsolationDiagnosticTests(WebIsolationTests):
+    def test_no_static_foreign_imports_in_installed_runtime(self):
+        root = Path(self.dist.locate_file("")).resolve()
+        require_known_debt(diagnostic_inventory(root, self.sources, self.foreign))
+        print("API_ISOLATION=BLOCKED; R85_KNOWN_IMPORTS=10; DIAGNOSTIC_ONLY")
+
+
 class CompanionIsolationTests(InstalledOnly):
     def test_companion_imports_without_math_wheel(self):
         # Import actual installed native entrypoint; not a native GUI launch.
