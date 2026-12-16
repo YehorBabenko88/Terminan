@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal as D, InvalidOperation
 
+from ..data import _decode_response
 from .core import Candle
 from .http_client import ManagedAsyncClient
 
@@ -55,7 +56,10 @@ class GridMarket:
                                          headers={"x-grid-token": self.token})
         if response.status_code != 200:
             raise GridUnavailable(f"Grid answered HTTP {response.status_code}")
-        body = response.json()
+        try:
+            body = _decode_response(response.content)
+        except (UnicodeError, ValueError, RecursionError):
+            raise GridUnavailable("invalid Grid JSON response") from None
         if not isinstance(body, dict) or body.get("api") != GRID_API:
             raise GridUnavailable("unexpected Grid API version")
         return body

@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal as D
 import websockets
+from ..data import _decode_response
 from .core import Trade, new_minute, floor_minute, RollingFlow
 from terminan.paper import PaperEngine, ClosedMinute, ExecutionTrade
 
@@ -154,7 +155,10 @@ class Runtime:
                             raw = await asyncio.wait_for(socket.recv(), timeout=1)
                             if not self.running:
                                 return
-                            self.receive(json.loads(raw))
+                            event = _decode_response(raw.encode("utf-8") if isinstance(raw, str) else raw)
+                            if type(event) is not dict:
+                                raise ValueError("MetaScalp live message is not a JSON object")
+                            self.receive(event)
                         except asyncio.TimeoutError:
                             continue
             except DurableSinksRequired:
