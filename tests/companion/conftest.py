@@ -30,3 +30,16 @@ def no_unmocked_external_http(monkeypatch):
             raise AssertionError(f'Unmocked external HTTP request: {request.url.host}')
         return await original(transport, request)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', handle)
+
+
+@pytest.fixture(scope='session', autouse=True)
+def math_service_peer():
+    """Every companion test reaches Math only through the real Math service."""
+    import os
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    import math_service_peer as peer
+    try:
+        peer.ensure()
+    except __import__('unittest').SkipTest:
+        pass  # Math-dependent tests then fail with MathUnavailable, never skip.

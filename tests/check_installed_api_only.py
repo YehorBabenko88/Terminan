@@ -258,8 +258,9 @@ class WebIsolationTests(InstalledOnly):
 
 
 # r85 debt inventory: exact installed source path, line, module, statement.
-# This is NOT an isolation allowlist. The strict WebIsolationTests above
-# remains unchanged and must pass independently before any SDK removal.
+# This is NOT an isolation allowlist. Retired in r104: every site below now
+# calls the Math service through terminan.math_client, so the installed
+# inventory must be empty; the list is kept as provenance of what was removed.
 KNOWN_R85_IMPORTS = (
     ("terminan/levels.py", 153, "market_compute_api", "from market_compute_api import TIMEFRAME_LEVELS_ABI, untouched_timeframe_levels"),
     ("terminan/contracts.py", 80, "market_profile_math", "from market_profile_math import volume_profile_poc"),
@@ -313,8 +314,11 @@ class DiagnosticInventoryTests(unittest.TestCase):
 class WebIsolationDiagnosticTests(WebIsolationTests):
     def test_no_static_foreign_imports_in_installed_runtime(self):
         root = Path(self.dist.locate_file("")).resolve()
-        require_known_debt(diagnostic_inventory(root, self.sources, self.foreign))
-        print("API_ISOLATION=BLOCKED; R85_KNOWN_IMPORTS=10; DIAGNOSTIC_ONLY")
+        found = diagnostic_inventory(root, self.sources, self.foreign)
+        self.assertEqual(found, [], "retired r85 import sites reappeared")
+        retired = {(path, module) for path, _line, module, _statement in KNOWN_R85_IMPORTS}
+        self.assertEqual(len(retired), len(KNOWN_R85_IMPORTS))
+        print("API_ISOLATION=PASS; R85_KNOWN_IMPORTS=0 (10 retired)")
 
 
 class CompanionIsolationTests(InstalledOnly):

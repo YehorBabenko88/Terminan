@@ -36,6 +36,8 @@ def test_runtime_gap_disables_poc_reference():
         t = T + timedelta(seconds=s)
         return {"Type":"trade_update", "Data":{"ticker":"BTCUSDT", "trades":[{
             "price":price, "size":"1", "side":"Buy", "time":t.isoformat()}]}}
+    r.paper.enabled = True
     r.receive(message(0, "100"))
-    r.receive(message(130, "103"))
-    assert "BTCUSDT" not in r.paper.reference
+    r.receive(message(130, "103"))  # minute 0 never closed contiguously: gap
+    assert r.receive(message(131, "103")) == []
+    assert r.paper.positions == {}

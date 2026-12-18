@@ -15,6 +15,13 @@ from terminan.paper_journal import PaperJournal
 from terminan.paper_ledger import PaperReplayLedger, ReplayConflict
 
 
+def setUpModule():
+    # Math is reached only via the real Math service (see math_service_peer).
+    import math_service_peer
+    math_service_peer.ensure()
+
+
+
 def event(sequence, kind, time, **values):
     return {
         "schema": "terminan.paper.event.v1", "sequence": sequence,

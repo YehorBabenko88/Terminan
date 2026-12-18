@@ -11,6 +11,13 @@ from terminan.levels import grid_level_candles, levels_from_grid_series, untouch
 from terminan.paper_ledger import canonical_json
 from terminan.server import Handler
 
+
+def setUpModule():
+    # Math is reached only via the real Math service (see math_service_peer).
+    import math_service_peer
+    math_service_peer.ensure()
+
+
 class LevelTests(unittest.TestCase):
     def test_high_low_touch_invalidation(self):
         h=3600000

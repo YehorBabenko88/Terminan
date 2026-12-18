@@ -1,8 +1,13 @@
-"""Pinned original Meta PaperEngine vs canonical Terminan parity.
+"""Pinned original Meta PaperEngine vs the Math-executed Terminan engine.
 
-Run only with exact source checkouts:
+Run only with exact source checkouts, Math installed from upstream/math
+(the original Meta engine imports Math; Terminan's engine uses the service):
   upstream/meta @ 9d0fb5c79a5da13b23f8daa066035b09f676a6fc
-  upstream/math @ 98d6783522aac7155cbb4635e5b29239746d88e0
+  upstream/math @ MATH_SHA (a Math candidate that ships math_service)
+Terminan's PaperEngine sends every event to the real Math service (started
+by tests/math_service_peer.py); fills must equal the original Meta engine.
+Trade sizing/ruin accounting moved to Math with the engine and is no longer
+in Terminan, so its historic parity is not checked here.
 This is offline source parity, NOT live exchange qualification.
 """
 from dataclasses import asdict
@@ -16,7 +21,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 META_SHA = "9d0fb5c79a5da13b23f8daa066035b09f676a6fc"
-MATH_SHA = "98d6783522aac7155cbb4635e5b29239746d88e0"
+MATH_SHA = os.environ.get("PARITY_MATH_SHA", "")
 META_ROOT = ROOT / "upstream" / "meta"
 MATH_ROOT = ROOT / "upstream" / "math"
 
@@ -31,8 +36,11 @@ def pinned_head(path, expected):
 
 
 pinned_head(META_ROOT, META_SHA)
+if len(MATH_SHA) != 40:
+    raise RuntimeError("PARITY_MATH_SHA must name the exact Math commit")
 pinned_head(MATH_ROOT, MATH_SHA)
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(META_ROOT / "src"))
 
 from meta_analyse.core import (  # noqa: E402
@@ -41,20 +49,9 @@ from meta_analyse.core import (  # noqa: E402
 from terminan.paper import (  # noqa: E402
     ClosedMinute, ExecutionTrade, PaperEngine,
 )
-from market_compute_api import compute_batch  # noqa: E402
-from terminan.paper import apply_sizing, ruin_stats, trade_net_pnl  # noqa: E402
-import importlib.util  # noqa: E402
+import math_service_peer  # noqa: E402
 
-# Frozen historic Math file is loaded as a source-authentic parity oracle only.
-_sizing_file = MATH_ROOT / 'python' / 'history_sizing.py'
-_sizing_blob = subprocess.check_output(
-    ['git', '-C', str(MATH_ROOT), 'hash-object', str(_sizing_file)], text=True,
-).strip()
-if _sizing_blob != '322289e3f9c5017c9b67babda68920c36ff5228e':
-    raise RuntimeError('HISTORIC_TRADE_SIZING_BLOB_MISMATCH')
-_sizing_spec = importlib.util.spec_from_file_location('pinned_historic_sizing', _sizing_file)
-_original_sizing = importlib.util.module_from_spec(_sizing_spec)
-_sizing_spec.loader.exec_module(_original_sizing)
+math_service_peer.ensure()
 
 T = datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc)
 SYMBOL = "BTCUSDT"
@@ -70,13 +67,12 @@ def terminan_event(offset, value, symbol=SYMBOL):
 
 
 def equivalent_state(first, second):
+    # Math holds position prices; Terminan sees each open position's side.
     return {
-        "reference": first.reference,
-        "positions": {k: asdict(v) for k, v in first.positions.items()},
+        "positions": {k: v.side for k, v in first.positions.items()},
         "fills": [asdict(v) for v in first.fills],
     } == {
-        "reference": second.reference,
-        "positions": {k: asdict(v) for k, v in second.positions.items()},
+        "positions": {k: v.side for k, v in second.positions.items()},
         "fills": [asdict(v) for v in second.fills],
     }
 
@@ -120,71 +116,15 @@ class PinnedSourcePaperParity(unittest.TestCase):
     def test_same_unclosed_minute_refusal(self):
         old, new = self.make_pair(complete=False)
         self.assert_next(old, new, 61, "103")
-        self.assertEqual(new.reference, {})
+        self.assertEqual(new.positions, {})
 
-    def test_actual_installed_math_sdk_poc_used_by_terminan(self):
-        source = {"snapshot_sha256": "a" * 64, "as_of_ms": 1,
-                  "units": {"price": "quote/base", "volume": "base"}}
-        request = {"schema": "math.market.compute.v1",
-                   "execution_authority": False, "source": source,
-                   "operations": [{
-                       "operation": "volume_profile_poc",
-                       "input": {"profile": [
-                           {"price": "100", "volume": "1"}],
-                           "close": "100"},
-                   }]}
-        output = compute_batch(request)
-        self.assertEqual(output["provenance"], "CALLER_SUPPLIED_UNATTESTED")
-        old = OriginalEngine()
-        new = PaperEngine()
-        old.enabled = new.enabled = True
-        old.on_closed_minute(
-            SYMBOL, new_minute(original_event(0, "100"), D("1")))
-        new.on_math_closed_minute(SYMBOL, T, request)
-        self.assertTrue(equivalent_state(old, new))
+    def test_math_service_executes_every_fill(self):
+        old, new = self.make_pair()
+        self.assertTrue(new.math_session_open)
         self.assert_next(old, new, 61, "102")
         self.assert_next(old, new, 62, "100")
+        self.assertEqual(len(new.fills), 1)
 
-
-
-class PinnedTradeSizingOwnershipParity(unittest.TestCase):
-    """Identical inputs against the exact historical Math trade-policy source."""
-
-    def setUp(self):
-        self.rows = [
-            {"signal_id": "a", "pnl": -3.2, "fees": .13, "slippage": .07, "mfe": 6., "mae": -5.},
-            {"signal_id": "b", "pnl": -1., "fees": .1, "slippage": 0., "mfe": 1., "mae": -2.},
-            {"signal_id": "c", "pnl": 4., "fees": .2, "slippage": .1, "mfe": 10., "mae": -3.},
-            {"signal_id": "d", "pnl": 2.5, "fees": 0., "slippage": 0., "mfe": 7., "mae": -1.},
-        ]
-
-    def test_all_sizing_modes_exact_historic_output(self):
-        for mode in ("FIXED", "MARTINGALE", "ANTI_MARTINGALE"):
-            for cap in (1., 4.):
-                with self.subTest(mode=mode, cap=cap):
-                    options = dict(mode=mode, base_size=1., multiplier=2.,
-                                   max_steps=3, max_size=cap)
-                    self.assertEqual(
-                        apply_sizing(self.rows, **options),
-                        _original_sizing.apply_sizing(self.rows, **options),
-                    )
-
-    def test_historic_ruin_ledger_parity(self):
-        for starting_equity in (10., 100., 1000.):
-            with self.subTest(starting_equity=starting_equity):
-                options = dict(starting_equity=starting_equity, ruin_fraction=.5)
-                self.assertEqual(
-                    ruin_stats(self.rows, **options),
-                    _original_sizing.ruin_stats(self.rows, **options),
-                )
-
-    def test_net_accounting_is_owned_by_terminan(self):
-        for row in self.rows:
-            self.assertEqual(
-                trade_net_pnl(row),
-                float(row.get("pnl", 0)) - float(row.get("fees", 0))
-                - float(row.get("slippage", 0)),
-            )
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

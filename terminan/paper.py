@@ -1,38 +1,36 @@
-"""Offline-only Meta PaperEngine compatibility in the single Terminan strategy owner.
+"""Terminan paper view: requests, receipts and display state, no execution.
 
-Ported from meta_analyse/src/meta_analyse/core.py at pinned source
-9d0fb5c79a5da13b23f8daa066035b09f676a6fc.
-
-Expects a CLOSED minute whose POC has already been calculated by the
-canonical Math SDK from Grid-sourced data. It never computes POC, connects
-to an exchange, persists market rows, or submits an order. Its trade
-arithmetic is execution-fill accounting, not a statistical/math kernel.
+The next-minute POC paper strategy (ported from meta_analyse at pinned
+9d0fb5c79a5da13b23f8daa066035b09f676a6fc) executes in Math. Terminan sends
+closed minutes and trades to a Math paper session, and offline replays to
+``/math/v1/paper/replay``, over the versioned Math service API. It never
+computes POC or fills, connects to an exchange, or submits an order.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from .contracts import (DataRequirement, StrategyDefinition,
                         StrategyRegistry, strategy_fingerprint)
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
+import logging
 import os
 import re
+import weakref
+from . import math_client
 from .paper_ledger import PaperReplayLedger, canonical_json
 
 D = Decimal
+LOG = logging.getLogger(__name__)
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 @dataclass(frozen=True)
-class Position:
+class OpenPosition:
+    """Side of a Math-held paper position (prices stay in Math)."""
     symbol: str
     side: str
-    entry: Decimal
-    target: Decimal
-    stop: Decimal
-    size: Decimal
-    entry_time: datetime
-    entry_fee: Decimal
 
 
 @dataclass(frozen=True)
@@ -65,158 +63,134 @@ class ExecutionTrade:
 
 
 class PaperEngine:
-    """Deterministic paper-only next-minute POC strategy; starts disabled."""
+    """Companion view of a Math paper session; Math executes every fill.
+
+    Terminan keeps only presentation state (fills received, open sides).
+    Entry/exit decisions, fees and slippage are computed by the Math service
+    (``math.paper.session.v1``). Starts disabled; there is no order route.
+    """
+
+    _RULES = ("threshold", "stop_pct", "fee_rate")
 
     def __init__(self, *, notional=D("100"), threshold=D("0.015"),
                  stop_pct=D("0.005"), fee_rate=D("0.0006"),
                  slippage_bps=D("2")):
-        self.notional = D(notional)
-        self.threshold = D(threshold)
-        self.stop_pct = D(stop_pct)
-        self.fee_rate = D(fee_rate)
-        self.slippage = D(slippage_bps) / D(10000)
-        if (not self.notional.is_finite() or self.notional <= 0
-                or any(not value.is_finite() or value < 0 for value in
-                       (self.threshold, self.stop_pct, self.fee_rate, self.slippage))
-                or self.fee_rate >= 1 or self.slippage >= 1):
+        values = {"notional": notional, "threshold": threshold, "stop_pct": stop_pct,
+                  "fee_rate": fee_rate, "slippage_bps": slippage_bps}
+        try:
+            decimals = {key: D(str(value)) for key, value in values.items()}
+        except ArithmeticError as exc:
+            raise ValueError("invalid paper execution parameters") from exc
+        if (any(not value.is_finite() or value < 0 for value in decimals.values())
+                or decimals["notional"] <= 0 or decimals["fee_rate"] >= 1
+                or decimals["slippage_bps"] >= 10000):
             raise ValueError("invalid paper execution parameters")
-        self.reference: dict[str, tuple[datetime, Decimal]] = {}
-        self.positions: dict[str, Position] = {}
+        self._parameters = {key: str(value) for key, value in decimals.items()}
+        self._rules = {key: decimals[key] for key in self._RULES}
+        self._pending_rules = set()
+        self._session_id = None
+        self.positions: dict[str, OpenPosition] = {}
         self.fills: list[PaperFill] = []
-        self.last_trade_time: dict[str, datetime] = {}
         self.enabled = False
 
+    def __getattr__(self, name):
+        if name in PaperEngine._RULES:
+            return self.__dict__["_rules"][name]
+        raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        if name in PaperEngine._RULES:
+            number = D(str(value))
+            if not number.is_finite() or number < 0 or (name == "fee_rate" and number >= 1):
+                raise ValueError("invalid paper execution parameters")
+            self._rules[name] = number
+            self._pending_rules.add(name)
+            return
+        object.__setattr__(self, name, value)
+
+    def _session(self, action, **body):
+        return math_client.paper_session({"schema": math_client.SESSION_SCHEMA,
+                                          "action": action, **body})
+
+    def _send(self, events):
+        if self._session_id is None:
+            created = self._session("create", parameters=self._parameters)
+            self._session_id = created["session_id"]
+            self._release = weakref.finalize(self, _release_session, self._session_id)
+            self._pending_rules = set(self._RULES)
+        if self._pending_rules:
+            self._session("configure", session_id=self._session_id, parameters={
+                key: str(self._rules[key]) for key in sorted(self._pending_rules)})
+            self._pending_rules = set()
+        result = self._session("events", session_id=self._session_id,
+                               enabled=bool(self.enabled), events=events)
+        sides = result.get("position_sides")
+        if type(sides) is not dict or result.get("execution_authority") is not False:
+            raise math_client.MathUnavailable("MATH_SESSION_RESULT_INVALID")
+        self.positions = {symbol: OpenPosition(symbol, side) for symbol, side in sides.items()}
+        fills = [_fill(item) for item in result.get("fills", [])]
+        self.fills.extend(fills)
+        return fills
+
+    @property
+    def math_session_open(self):
+        """True once any event reached Math (a session exists there)."""
+        return self._session_id is not None
+
+    def close(self):
+        """Release the Math session (also done when the engine is collected)."""
+        if self._session_id is not None:
+            self._session_id = None
+            self._release()
+
     @staticmethod
-    def _minute_start(timestamp: datetime) -> datetime:
+    def _ms(timestamp):
         if not isinstance(timestamp, datetime) or timestamp.tzinfo is None:
             raise ValueError("aware execution timestamp required")
-        return timestamp.astimezone(timezone.utc).replace(second=0, microsecond=0)
+        delta = timestamp.astimezone(timezone.utc) - _EPOCH
+        return delta.days * 86400000 + delta.seconds * 1000 + delta.microseconds // 1000
 
     def on_closed_minute(self, symbol: str, minute: ClosedMinute) -> None:
         if not isinstance(symbol, str) or not symbol:
             raise ValueError("invalid symbol")
-        if minute.complete is not True:
-            self.reference.pop(symbol, None)
-            return
-        start = self._minute_start(minute.start)
-        if start != minute.start.astimezone(timezone.utc):
-            raise ValueError("minute start not aligned")
-        poc = D(minute.poc)
-        if not poc.is_finite() or poc <= 0:
-            raise ValueError("invalid math POC")
-        previous = self.reference.get(symbol)
-        if previous is not None and start < previous[0]:
-            raise ValueError("out-of-order closed minute")
-        self.reference[symbol] = (start, poc)
-
-    def on_math_closed_minute(self, symbol, start, request, *, compute=None):
-        """Consume the installed canonical Math SDK, never a local POC copy.
-
-        Caller-supplied snapshot digest is UNATTESTED by the SDK. This method
-        is offline/paper-only and does not qualify public Grid market feeds.
-        """
-        if (not isinstance(request, dict)
-                or request.get("schema") != "math.market.compute.v1"
-                or request.get("execution_authority") is not False
-                or not isinstance(request.get("operations"), list)
-                or len(request["operations"]) != 1
-                or not isinstance(request["operations"][0], dict)
-                or request["operations"][0].get("operation") != "volume_profile_poc"):
-            raise ValueError("invalid Math POC request")
-        if compute is None:
-            from market_compute_api import compute_batch
-            compute = compute_batch
-        result = compute(request)
-        if (not isinstance(result, dict)
-                or result.get("schema") != "math.market.result.v1"
-                or result.get("execution_authority") is not False
-                or result.get("trading_authorized") is not False
-                or result.get("provenance") != "CALLER_SUPPLIED_UNATTESTED"
-                or result.get("source") != request.get("source")
-                or not isinstance(result.get("results"), list)
-                or len(result["results"]) != 1
-                or not isinstance(result["results"][0], dict)
-                or result["results"][0].get("operation") != "volume_profile_poc"
-                or result["results"][0].get("value") is None):
-            raise ValueError("Math POC result not admitted")
-        minute = ClosedMinute(
-            self._minute_start(start),
-            D(result["results"][0]["value"]),
-            True,
-            "CALLER_SUPPLIED_UNATTESTED",
-        )
-        self.on_closed_minute(symbol, minute)
+        self._send([{"kind": "closed_minute", "symbol": symbol,
+                     "start_ms": self._ms(minute.start), "poc": str(minute.poc),
+                     "complete": minute.complete is True}])
 
     def on_gap(self, symbol: str) -> None:
-        """Invalidate possible new entries; retain existing positions."""
-        self.reference.pop(symbol, None)
+        """Invalidate possible new entries; Math retains existing positions."""
+        if not isinstance(symbol, str) or not symbol:
+            raise ValueError("invalid symbol")
+        self._send([{"kind": "gap", "symbol": symbol}])
 
     def on_trade(self, trade: ExecutionTrade) -> PaperFill | None:
         if not self.enabled:
-            return None
+            return None  # Math ignores trades for a disabled engine as well.
         if not isinstance(trade.symbol, str) or not trade.symbol:
             raise ValueError("invalid symbol")
-        timestamp = self._minute_start(trade.time)
-        price = D(trade.price)
-        if not price.is_finite() or price <= 0:
-            raise ValueError("invalid execution price")
-        symbol = trade.symbol
-        prior = self.last_trade_time.get(symbol)
-        if prior is not None and trade.time < prior:
-            raise ValueError("out-of-order paper execution")
-        self.last_trade_time[symbol] = trade.time
-        position = self.positions.get(symbol)
-        if position:
-            if position.side == "long":
-                triggered = ("stop" if price <= position.stop else
-                             "target" if price >= position.target else "")
-                if not triggered:
-                    return None
-                exit_price = (min(price, position.stop) if triggered == "stop"
-                              else position.target)
-                exit_price *= D(1) - self.slippage
-                gross = (exit_price - position.entry) * position.size
-            else:
-                triggered = ("stop" if price >= position.stop else
-                             "target" if price <= position.target else "")
-                if not triggered:
-                    return None
-                exit_price = (max(price, position.stop) if triggered == "stop"
-                              else position.target)
-                exit_price *= D(1) + self.slippage
-                gross = (position.entry - exit_price) * position.size
-            exit_fee = position.size * exit_price * self.fee_rate
-            fill = PaperFill(
-                symbol, position.side, position.entry, exit_price,
-                triggered, gross, position.entry_fee + exit_fee,
-                gross - position.entry_fee - exit_fee, trade.time,
-            )
-            self.fills.append(fill)
-            del self.positions[symbol]
-            return fill
-        ref = self.reference.get(symbol)
-        if not ref or timestamp != ref[0] + timedelta(minutes=1):
-            return None
-        poc = ref[1]
-        if price >= poc * (D(1) + self.threshold):
-            side = "short"
-            entry = price * (D(1) - self.slippage)
-            stop = entry * (D(1) + self.stop_pct)
-        elif price <= poc * (D(1) - self.threshold):
-            side = "long"
-            entry = price * (D(1) + self.slippage)
-            stop = entry * (D(1) - self.stop_pct)
-        else:
-            return None
-        if entry == poc:
-            return None
-        size = self.notional / entry
-        self.positions[symbol] = Position(
-            symbol, side, entry, poc, stop, size, trade.time,
-            self.notional * self.fee_rate,
-        )
-        self.reference.pop(symbol, None)
-        return None
+        fills = self._send([{"kind": "trade", "symbol": trade.symbol,
+                             "time_ms": self._ms(trade.time), "price": str(trade.price)}])
+        return fills[-1] if fills else None
+
+
+def _release_session(session_id):
+    # Runs on close() or garbage collection. Math also expires idle sessions,
+    # so an unreachable service here only delays the release; it is logged.
+    try:
+        math_client.paper_session({"schema": math_client.SESSION_SCHEMA,
+                                   "action": "close", "session_id": session_id})
+    except (math_client.MathUnavailable, ValueError) as exc:
+        LOG.warning("Math paper session release deferred to idle expiry: %s",
+                    type(exc).__name__)
+
+
+def _fill(item):
+    try:
+        return PaperFill(item["symbol"], item["side"], D(item["entry"]), D(item["exit"]),
+                         item["reason"], D(item["gross"]), D(item["fees"]), D(item["net"]),
+                         _EPOCH + timedelta(milliseconds=item["exit_time_ms"]))
+    except (KeyError, TypeError, ArithmeticError) as exc:
+        raise math_client.MathUnavailable("MATH_SESSION_RESULT_INVALID") from exc
 
 
 # One application registry instance, using the ONLY implementation owned by
@@ -235,8 +209,9 @@ STRATEGIES.register(StrategyDefinition(
 
 REPLAY_SCHEMA = "terminan.paper.replay.v1"
 REPLAY_RESULT = "terminan.paper.result.v1"
+MATH_REPLAY_SCHEMA = "terminan.paper.replay.v2"  # Math's replay request schema
+MATH_STRATEGY_ID = "poc_next_minute"  # Math's id for meta.poc.next_minute
 _MAX_EVENTS = 1024
-_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _SYMBOL = re.compile(r"[A-Z0-9]{2,30}")
 _RUN_ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
@@ -259,10 +234,10 @@ def _serialize(value):
     return value
 
 
-def replay_paper(request, *, compute=None):
-    """Run bounded deterministic *offline* paper replay, never market orders.
+def replay_paper(request):
+    """Forward a bounded *offline* paper replay to Math, never market orders.
 
-    Every closed minute obtains POC from the installed canonical Math SDK.
+    Math computes every POC and fill (``/math/v1/paper/replay``).
     The request's source SHA is caller-supplied, NOT authenticated Grid data.
     Set TERMINAN_PAPER_LEDGER to a dedicated local SQLite file to retain
     completed receipts. Without it, replay stays stateless. A configured
@@ -350,51 +325,41 @@ def replay_paper(request, *, compute=None):
             or choice["version"] != definition.version
             or not definition.enabled):
         raise ValueError("strategy not registered or disabled")
-    engine = PaperEngine(**params)
-    engine.enabled = True  # Only offline simulated fills; no live order route.
     previous_ms = -1
     for event in events:
         if type(event) is not dict or "kind" not in event:
             raise ValueError("invalid paper replay event")
-        kind = event["kind"]
         stamp = event.get("event_ms")
-        timestamp = _timestamp(stamp)
+        _timestamp(stamp)
         if stamp < previous_ms:
             raise ValueError("out-of-order replay events")
         previous_ms = stamp
-        symbol = event.get("symbol")
-        if type(symbol) is not str or not _SYMBOL.fullmatch(symbol):
-            raise ValueError("invalid paper replay symbol")
-        if kind == "closed_minute":
-            if set(event) != {"kind", "event_ms", "symbol", "profile", "close"}:
-                raise ValueError("invalid closed-minute event")
-            if stamp % 60000:
-                raise ValueError("closed minute must be published at minute boundary")
-            math_request = {
-                "schema": "math.market.compute.v1",
-                "execution_authority": False,
-                "source": request["source"],
-                "operations": [{
-                    "operation": "volume_profile_poc",
-                    "input": {"profile": event["profile"], "close": event["close"]},
-                }],
-            }
-            engine.on_math_closed_minute(
-                symbol, timestamp - timedelta(minutes=1),
-                math_request, compute=compute,
-            )
-        elif kind == "trade":
-            if set(event) != {"kind", "event_ms", "symbol", "price"}:
-                raise ValueError("invalid trade event")
-            if type(event["price"]) is not str:
-                raise ValueError("invalid execution price encoding")
-            engine.on_trade(ExecutionTrade(symbol, timestamp, D(event["price"])))
-        elif kind == "gap":
-            if set(event) != {"kind", "event_ms", "symbol"}:
-                raise ValueError("invalid source gap event")
-            engine.on_gap(symbol)
-        else:
-            raise ValueError("unknown replay event kind")
+    if source["as_of_ms"] < previous_ms:
+        raise ValueError("replay events after source as_of_ms")
+    math_request = {
+        "schema": MATH_REPLAY_SCHEMA,
+        "run_id": request["run_id"],
+        "source": source,
+        "parameters": params,
+        "events": events,
+    }
+    if comparison is not None:
+        math_request["comparison"] = {
+            **comparison,
+            "schema": "terminan.market_data.comparison.v1",
+            "strategy_name": MATH_STRATEGY_ID,
+        }
+    executed = math_client.paper_replay(math_request)
+    if (type(executed) is not dict
+            or executed.get("execution_authority") is not False
+            or executed.get("trading_authorized") is not False
+            or executed.get("status") != "OFFLINE_UNATTESTED"
+            or executed.get("run_id") != request["run_id"]
+            or executed.get("events_processed") != len(events)
+            or type(executed.get("fills")) is not list
+            or type(executed.get("open_positions")) is not dict
+            or type(executed.get("result_sha256")) is not str):
+        raise math_client.MathUnavailable("MATH_REPLAY_RESULT_INVALID")
     result = {
         "schema": REPLAY_RESULT,
         "run_id": request["run_id"],
@@ -410,10 +375,13 @@ def replay_paper(request, *, compute=None):
         "source": request["source"],
         "request_sha256": request_sha256,
         "events_processed": len(events),
-        "fills": [_serialize(asdict(fill)) for fill in engine.fills],
-        "open_positions": {
-            symbol: _serialize(asdict(position))
-            for symbol, position in sorted(engine.positions.items())
+        "fills": executed["fills"],
+        "open_positions": executed["open_positions"],
+        "executed_by": {
+            "api": math_client.API,
+            "schema": executed.get("schema"),
+            "strategy": executed.get("strategy"),
+            "result_sha256": executed["result_sha256"],
         },
     }
     if comparison is not None:
@@ -440,65 +408,3 @@ def replay_paper(request, *, compute=None):
     if ledger is not None:
         return ledger.record(result)
     return result
-
-
-# Historical trade sizing/equity policy transferred from the old Math research
-# helpers (math PR #121 / python/history_sizing.py). These are trading
-# execution/portfolio accounting decisions and belong exclusively to Terminan.
-# Legacy float behavior and return fields are preserved for existing receipts;
-# they are NOT mathematical statistics or live order quantities.
-
-
-def apply_sizing(trades, mode="FIXED", base_size=1.0, multiplier=2.0,
-                 max_steps=3, max_size=4.0):
-    """Apply legacy FIXED/MARTINGALE/ANTI_MARTINGALE paper sizing policy."""
-    out = []
-    step = 0
-    for row in trades:
-        x = dict(row)
-        if mode == "FIXED":
-            size = float(base_size)
-        elif mode in ("MARTINGALE", "ANTI_MARTINGALE"):
-            size = min(float(max_size), float(base_size) * (float(multiplier) ** step))
-        else:
-            raise ValueError("unknown sizing mode")
-        x["sizing_mode"] = mode
-        x["size_multiplier"] = size
-        for k in ("pnl", "fees", "slippage", "mfe", "mae"):
-            if k in x and x[k] is not None:
-                x[k] = float(x[k]) * size
-        net = trade_net_pnl(x)
-        out.append(x)
-        if mode == "MARTINGALE":
-            step = min(int(max_steps), step + 1) if net < 0 else 0
-        elif mode == "ANTI_MARTINGALE":
-            step = min(int(max_steps), step + 1) if net > 0 else 0
-    return out
-
-
-def ruin_stats(trades, starting_equity=100.0, ruin_fraction=.5):
-    """Legacy simulated trading account equity/ruin ledger, NOT Math research."""
-    equity = peak = float(starting_equity)
-    min_eq = equity
-    max_dd = 0.0
-    ruined = False
-    threshold = starting_equity * float(ruin_fraction)
-    for x in trades:
-        equity += trade_net_pnl(x)
-        peak = max(peak, equity)
-        min_eq = min(min_eq, equity)
-        max_dd = max(max_dd, peak - equity)
-        if equity <= threshold:
-            ruined = True
-    return {
-        "ending_equity": equity,
-        "min_equity": min_eq,
-        "max_drawdown": max_dd,
-        "ruin_threshold": threshold,
-        "ruined": ruined,
-    }
-
-
-def trade_net_pnl(row):
-    """Old Math history_statistics._net: virtual execution PnL accounting only."""
-    return float(row.get("pnl", 0)) - float(row.get("fees", 0)) - float(row.get("slippage", 0))

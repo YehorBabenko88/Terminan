@@ -11,6 +11,13 @@ from terminan import control
 from terminan.server import Handler
 
 
+def setUpModule():
+    # Math is reached only via the real Math service (see math_service_peer).
+    import math_service_peer
+    math_service_peer.ensure()
+
+
+
 TOKEN = "test-only-operator-token"
 BAD = (
     b'{"a":1,"a":2}',

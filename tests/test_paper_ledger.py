@@ -19,7 +19,14 @@ from terminan.contracts import StrategyRegistry
 from terminan.paper import STRATEGIES, replay_paper
 from terminan.paper_ledger import PaperReplayLedger, ReplayConflict
 from terminan.server import Handler
-from test_paper import mock_math, offline_request
+from test_paper import offline_request, replay_without_math
+
+
+def setUpModule():
+    # Math is reached only via the real Math service (see math_service_peer).
+    import math_service_peer
+    math_service_peer.ensure()
+
 
 
 class PaperReplayLedgerTests(unittest.TestCase):
@@ -33,59 +40,53 @@ class PaperReplayLedgerTests(unittest.TestCase):
         self.request = offline_request()
 
     def test_opt_in_replay_survives_reopen_and_math_unavailability(self):
-        def unavailable(_):
-            self.fail("a stored receipt should not invoke Math again")
 
-        first = replay_paper(self.request, compute=mock_math)
+        first = replay_paper(self.request)
         self.assertEqual(first["status"], "OFFLINE_UNATTESTED")
         self.assertFalse(first["trading_authorized"])
         self.assertEqual(first, PaperReplayLedger(self.path).read(
             first["run_id"], first["request_sha256"]))
-        self.assertEqual(first, replay_paper(self.request, compute=unavailable))
+        self.assertEqual(first, replay_without_math(self.request))
 
     def test_changed_request_cannot_overwrite_run(self):
-        original = replay_paper(self.request, compute=mock_math)
+        original = replay_paper(self.request)
         different = copy.deepcopy(self.request)
         different["parameters"]["notional"] = "200"
         with self.assertRaises(ReplayConflict):
-            replay_paper(different, compute=mock_math)
-        self.assertEqual(original, replay_paper(self.request, compute=mock_math))
+            replay_paper(different)
+        self.assertEqual(original, replay_paper(self.request))
 
     def test_committed_receipt_survives_disabled_strategy(self):
         definition, = STRATEGIES.discover()
         self.request["strategy"] = {"id": definition.id, "version": definition.version}
-        original = replay_paper(self.request, compute=mock_math)
+        original = replay_paper(self.request)
         registry = StrategyRegistry()
         registry.register(definition)
         registry.set_enabled(definition.id, definition.version, False)
 
-        def unavailable(_):
-            self.fail("receipt readback should not invoke Math")
 
         with patch("terminan.paper.STRATEGIES", registry):
-            self.assertEqual(original, replay_paper(self.request, compute=unavailable))
+            self.assertEqual(original, replay_without_math(self.request))
             with self.assertRaisesRegex(ValueError, "strategy not registered or disabled"):
-                replay_paper(dict(self.request, run_id="new-run"), compute=unavailable)
+                replay_without_math(dict(self.request, run_id="new-run"))
 
     def test_restore_backup_preserves_committed_receipt_and_conflict(self):
-        original = replay_paper(self.request, compute=mock_math)
+        original = replay_paper(self.request)
         backup_path = self.path.with_name("restored.sqlite3")
         with closing(sqlite3.connect(self.path)) as source, \
                 closing(sqlite3.connect(backup_path)) as backup:
             source.backup(backup)
             self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
-        def unavailable(_):
-            self.fail("restored receipt should not invoke Math")
 
         with patch.dict(os.environ, {"TERMINAN_PAPER_LEDGER": str(backup_path)}):
-            self.assertEqual(original, replay_paper(self.request, compute=unavailable))
+            self.assertEqual(original, replay_without_math(self.request))
             different = dict(self.request, parameters={"notional": "200"})
             with self.assertRaises(ReplayConflict):
-                replay_paper(different, compute=unavailable)
+                replay_without_math(different)
 
     def test_abrupt_writer_exit_rolls_back_partial_publication(self):
-        original = replay_paper(self.request, compute=mock_math)
+        original = replay_paper(self.request)
         crash = """
 import os
 import sqlite3
@@ -100,32 +101,36 @@ os._exit(42)
         child = subprocess.run([sys.executable, "-c", crash, str(self.path)],
                                timeout=10, check=False)
         self.assertEqual(child.returncode, 42)
-        self.assertEqual(original, replay_paper(self.request, compute=mock_math))
-        result = replay_paper(dict(self.request, run_id="interrupted"), compute=mock_math)
+        self.assertEqual(original, replay_paper(self.request))
+        result = replay_paper(dict(self.request, run_id="interrupted"))
         self.assertEqual(result["run_id"], "interrupted")
 
     def test_failed_replay_leaves_run_id_available(self):
         with self.assertRaises(ValueError):
             invalid = dict(self.request, events=[{"kind": "unknown"}])
-            replay_paper(invalid, compute=mock_math)
-        self.assertEqual(len(replay_paper(self.request, compute=mock_math)["fills"]), 1)
+            replay_paper(invalid)
+        self.assertEqual(len(replay_paper(self.request)["fills"]), 1)
 
     def test_concurrent_different_requests_leave_only_winner(self):
         barrier = Barrier(2)
         different = copy.deepcopy(self.request)
         different["parameters"]["notional"] = "200"
 
-        def compute(request):
+        from terminan import math_client
+        real = math_client.paper_replay
+
+        def both_in_math(request):  # both runs reach the real Math service
             barrier.wait(timeout=5)
-            return mock_math(request)
+            return real(request)
 
         def attempt(request):
             try:
-                return replay_paper(request, compute=compute)
+                return replay_paper(request)
             except ReplayConflict:
                 return None
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with patch("terminan.math_client.paper_replay", both_in_math), \
+                ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(attempt, (self.request, different)))
         receipts = [result for result in results if result is not None]
         self.assertEqual(len(receipts), 1)
@@ -134,19 +139,19 @@ os._exit(42)
             receipt["run_id"], receipt["request_sha256"]))
 
     def test_modified_result_is_rejected(self):
-        original = replay_paper(self.request, compute=mock_math)
+        original = replay_paper(self.request)
         with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute("UPDATE paper_replay_receipts SET receipt = ?",
                                (json.dumps(dict(original, status="LIVE")),))
         with self.assertRaisesRegex(RuntimeError, "receipt integrity"):
-            replay_paper(self.request, compute=mock_math)
+            replay_paper(self.request)
 
     def test_existing_foreign_database_is_left_untouched(self):
         with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute("CREATE TABLE legacy_history(value TEXT)")
             connection.execute("INSERT INTO legacy_history VALUES ('keep')")
         with self.assertRaisesRegex(RuntimeError, "dedicated"):
-            replay_paper(self.request, compute=mock_math)
+            replay_paper(self.request)
         with closing(sqlite3.connect(self.path)) as connection:
             self.assertEqual(connection.execute(
                 "SELECT name FROM sqlite_schema WHERE type='table'"
@@ -156,10 +161,10 @@ os._exit(42)
             ).fetchall(), [("keep",)])
 
     def test_http_replay_returns_same_receipt_after_server_restart(self):
-        def post(compute, request):
-            module = types.ModuleType("market_compute_api")
-            module.compute_batch = compute
-            with patch.dict(sys.modules, {"market_compute_api": module}), \
+        def post(math_allowed, request):
+            forbid = patch("terminan.math_client.paper_replay",
+                           side_effect=AssertionError("Math must not be invoked"))
+            with (patch.dict({}) if math_allowed else forbid), \
                     patch.object(Handler, "log_message"):
                 with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
                     worker = Thread(target=server.serve_forever)
@@ -177,19 +182,17 @@ os._exit(42)
                         server.shutdown()
                         worker.join()
 
-        def unavailable(_):
-            self.fail("retry should return the committed receipt")
 
         for invalid in (float("nan"), float("inf"), float("-inf")):
             rejected = dict(self.request, parameters={"notional": invalid})
-            self.assertEqual(post(unavailable, rejected)[0], 400)
+            self.assertEqual(post(False, rejected)[0], 400)
         self.assertFalse(self.path.exists())
-        status, first = post(mock_math, self.request)
+        status, first = post(True, self.request)
         self.assertEqual(status, 200)
         self.assertEqual(len(first["fills"]), 1)
-        self.assertEqual(post(unavailable, self.request), (200, first))
+        self.assertEqual(post(False, self.request), (200, first))
         changed = dict(self.request, parameters={"notional": "200"})
-        self.assertEqual(post(unavailable, changed)[0], 400)
+        self.assertEqual(post(False, changed)[0], 400)
 
     def _comparison_request(self):
         request = copy.deepcopy(self.request)
@@ -208,7 +211,7 @@ os._exit(42)
 
     def test_legacy_base_fold_context_is_inert_and_recoverable(self):
         request = self._comparison_request()
-        receipt = replay_paper(request, compute=mock_math)
+        receipt = replay_paper(request)
         self.assertEqual(receipt["status"], "OFFLINE_UNATTESTED")
         self.assertFalse(receipt["trading_authorized"])
         self.assertEqual(receipt["comparison"]["variant"], "BASE")
@@ -232,17 +235,16 @@ os._exit(42)
         })
         self.assertEqual(receipt, PaperReplayLedger(self.path).read(
             request["run_id"], receipt["request_sha256"]))
-        self.assertEqual(receipt, replay_paper(
-            request, compute=lambda _: self.fail("must reuse durable receipt")))
+        self.assertEqual(receipt, replay_without_math(request))
 
     def test_fold_context_participates_in_immutable_receipt_identity(self):
         request = self._comparison_request()
-        receipt = replay_paper(request, compute=mock_math)
+        receipt = replay_paper(request)
         modified = copy.deepcopy(request)
         modified["comparison"]["fold"] = 3
         with self.assertRaises(ReplayConflict):
-            replay_paper(modified, compute=mock_math)
-        self.assertEqual(replay_paper(request, compute=mock_math), receipt)
+            replay_paper(modified)
+        self.assertEqual(replay_paper(request), receipt)
 
     def test_unimplemented_grid_variants_and_mismatched_scope_rejected(self):
         request = self._comparison_request()
@@ -252,7 +254,7 @@ os._exit(42)
                 invalid = copy.deepcopy(request)
                 invalid["comparison"]["variant"] = variant
                 with self.assertRaises(ValueError):
-                    replay_paper(invalid, compute=mock_math)
+                    replay_paper(invalid)
         for change in (
             {"strategy_name": "other.strategy"},
             {"setup": "BREAKOUT"},
@@ -267,15 +269,15 @@ os._exit(42)
                 invalid = copy.deepcopy(request)
                 invalid["comparison"].update(change)
                 with self.assertRaises(ValueError):
-                    replay_paper(invalid, compute=mock_math)
+                    replay_paper(invalid)
         null_context = copy.deepcopy(request)
         null_context["comparison"] = None
         with self.assertRaises(ValueError):
-            replay_paper(null_context, compute=mock_math)
+            replay_paper(null_context)
         resumed_as_input = copy.deepcopy(request)
         resumed_as_input["checkpoint"] = {"state": "COMPLETE_RESULT_ONLY"}
         with self.assertRaises(ValueError):
-            replay_paper(resumed_as_input, compute=mock_math)
+            replay_paper(resumed_as_input)
         self.assertFalse(self.path.exists())
 
     def test_grid_ui_is_present_alongside_durable_paper_api(self):
@@ -288,5 +290,4 @@ os._exit(42)
         self.assertIn("TERMINAN_GRID_URL", html)
         self.assertNotIn("submitOrder(", html)
         self.assertNotIn("createOrder(", html)
-        self.assertEqual(len(replay_paper(
-            self.request, compute=mock_math)["fills"]), 1)
+        self.assertEqual(len(replay_paper(self.request)["fills"]), 1)

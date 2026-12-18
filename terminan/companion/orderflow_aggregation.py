@@ -3,7 +3,7 @@
 No independent aggregation implementation; historical callers retain FlowMetrics DTO.
 """
 from decimal import Decimal
-from market_compute_api import STREAM_ABI, aggregate_orderflow_stream
+from terminan.math_client import STREAM_ABI, aggregate_orderflow_stream
 from .orderflow_metrics import FlowMetrics
 
 

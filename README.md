@@ -104,8 +104,9 @@ paper-replay panel. Its POST route is part of the existing loopback server:
 
 - `POST /api/paper/replay` accepts `terminan.paper.replay.v1`, at most
   256 KiB and 1024 ordered market events, never real orders.
-- Closed-minute POC is delegated to the installed Math-owned SDK
-  `market_compute_api.compute_batch`, not recalculated in Terminan.
+- The replay is executed by Math (`POST /math/v1/paper/replay` on the Math
+  service): Math computes every closed-minute POC and every fill. Terminan
+  validates the request, keeps the optional receipt ledger and shows results.
 - Events are caller supplied, not authenticated Grid market data; outputs
   have `trading_authorized=false`, `execution_authority=false`,
   `status=OFFLINE_UNATTESTED`, deterministic request and result SHA-256.
@@ -127,7 +128,7 @@ Minimal *synthetic offline* example for pasting into Terminan (not Bybit data):
   "run_id": "offline-sample",
   "source": {
     "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "as_of_ms": 0,
+    "as_of_ms": 62000,
     "units": {"price": "quote/base", "volume": "base"}
   },
   "parameters": {},
@@ -140,14 +141,29 @@ Minimal *synthetic offline* example for pasting into Terminan (not Bybit data):
 }
 ```
 
-The Math package must be installed by the eventual Unified installer; if
-missing, Terminan returns `MATH_SDK_UNAVAILABLE` rather than substituting a
-second POC algorithm. This is offline development functionality, **not
-release acceptance**. Qualified Grid history/live ingestion, durable fenced
-results migration to the final Unified-managed installation, physical
-Windows/browser tests, and Terminan-owned trading PnL remain release gates.
-Math owns POC/research only; it does NOT implement execution, fees, simulated
-orders, equity, or strategy promotion. No live trading route exists.
+`source.as_of_ms` must not precede any event (Math refuses lookahead). If the
+Math service is not reachable, Terminan returns `503 MATH_SERVICE_UNAVAILABLE`
+rather than substituting a second algorithm. This is offline development
+functionality, **not release acceptance**. No live trading route exists.
+
+## Math service (the only way Terminan reaches Math)
+
+Terminan never imports Math. Every calculation (levels, POC, footprint,
+order-flow, tape and wall metrics, paper replay and the companion's paper
+session) is a call to the versioned Math service API (`math.service.v1`,
+module `terminan.math_client`):
+
+- `TERMINAN_MATH_URL`, default `http://127.0.0.1:18780` (plain HTTP only to
+  a loopback host; otherwise `https://`).
+- `TERMINAN_MATH_TOKEN`, the Math service token (`MATH_SERVICE_TOKEN` of the
+  `math-service` process); sent only in the `x-math-token` header.
+
+Math refusals of bad input surface as `ValueError` (HTTP 400 from the
+Terminan API); an unreachable or failing Math service as `MathUnavailable`
+(HTTP 503). Tests start the real Math service in a separate process
+(`tests/math_service_peer.py`; `TERMINAN_TEST_MATH_PYTHON` names a separate
+Math environment, `TERMINAN_REQUIRE_MATH_SERVICE=1` makes its absence a
+failure). Trade sizing and ruin accounting live in Math with the engine.
 
 ## Independent package (Stage 9 candidate)
 
@@ -160,17 +176,16 @@ python -m pip install --no-deps dist/unified_terminan-0.1.0-py3-none-any.whl
 terminan
 ```
 
-The console command binds only to loopback by default. The installed wheel
-includes the existing HTML terminal and monitor resources. History and status
-UI can run without Math; the offline paper replay returns
-`MATH_SDK_UNAVAILABLE` until a separately version-pinned
-`unified-math-kernels==0.1.0` is installed by the authorized deployment
-process. Do not resolve an unreviewed Math wheel or grant raw database writes.
+The console command binds only to loopback by default (`TERMINAN_PORT`,
+default 8765). The installed wheel includes the existing HTML terminal and
+monitor resources. History and status UI can run without Math; calculations
+answer 503 until the Math service is reachable. Do not install Math into
+Terminan's environment or grant raw database writes.
 
-CI now tests Terminan under Python 3.11 and 3.12 on Windows and Ubuntu,
-including independent wheel build + installed-origin import checks. The
-separately pinned Math SDK parity job remains Python 3.12 until the Math
-distributor qualifies Python 3.11. This proves only package import/resources;
+CI tests Terminan under Python 3.11, 3.12 and 3.13 on Windows and Ubuntu,
+with the Math service from a separate CPython 3.13 Math environment pinned to
+the Math candidate commit, including independent wheel build, installed-origin
+import checks and the strict installed API-isolation gate. This proves only package import/resources;
 actual installer, authenticated cross-host Grid and Unified integration,
 source-origin acceptance and physical Windows E2E require further gates.
 
@@ -219,7 +234,7 @@ TERMINAN_GRID_URL=http://grid:8000 TERMINAN_GRID_TOKEN=... terminan-companion
   `/market/v1/live` WebSocket relay, with explicit `gap` events. The companion
   opens no Bybit connection and no database of another module.
 - **Analysis**: footprint, tape velocity, walls/liquidity, order-flow metrics,
-  feed freshness and health, using Math's kernels (`market_profile_math`).
+  feed freshness and health, computed by Math's kernels via the Math service.
 - **MetaScalp**: local API discovery, opening combos, publishing verified
   levels (`terminan/metascalp_levels.py` ownership rules) and level-crossing
   notices. The reconciliation journal is a local SQLite file

@@ -8,7 +8,7 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from urllib.parse import parse_qs, urlsplit
-from . import control, data, system
+from . import control, data, math_client, paper, system
 from .monitor import fleet_snapshot
 
 _JSON_HEADERS = (
@@ -67,11 +67,10 @@ class Handler(BaseHTTPRequestHandler):
             request = data._decode_response(raw)
             if type(request) is not dict:
                 raise ValueError("JSON object required")
-            from .paper import replay_paper
-            result = replay_paper(request)
+            result = paper.replay_paper(request)
             status = 200
-        except ImportError:
-            status, result = 503, {"error": "MATH_SDK_UNAVAILABLE"}
+        except math_client.MathUnavailable:
+            status, result = 503, {"error": "MATH_SERVICE_UNAVAILABLE"}
         except (ValueError, UnicodeError, RecursionError):
             pass  # Never leak input or internal errors.
         except Exception:
@@ -117,6 +116,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = b'{"error":"not found"}'; self.send_response(404); self.send_header("Content-Type","application/json")
             except data.GridUnavailable:
                 body = b'{"error":"Grid unavailable"}'; self.send_response(503); self.send_header("Content-Type","application/json")
+            except math_client.MathUnavailable:
+                body = b'{"error":"Math unavailable"}'; self.send_response(503); self.send_header("Content-Type","application/json")
             except ValueError as exc:
                 body = json.dumps({"error":str(exc)}).encode(); self.send_response(400); self.send_header("Content-Type","application/json")
             except Exception:

@@ -13,6 +13,13 @@ from urllib.parse import parse_qs, urlsplit
 
 from terminan import data
 
+
+def setUpModule():
+    # Math is reached only via the real Math service (see math_service_peer).
+    import math_service_peer
+    math_service_peer.ensure()
+
+
 HOUR = 3_600_000
 
 
