@@ -172,7 +172,13 @@ def run():
     host=os.environ.get("TERMINAN_HOST","127.0.0.1")
     if host not in ("127.0.0.1","localhost","::1"):
         raise SystemExit("Remote binding disabled until authentication is implemented")
-    server=ThreadingHTTPServer((host,8765),Handler)
+    raw_port = os.environ.get("TERMINAN_PORT", "8765")
+    # Separate port so Terminan and a Grid coordinator (also 8765 by default)
+    # can run on one test computer.
+    if not (raw_port.isascii() and raw_port.isdigit() and 1 <= int(raw_port) <= 65535):
+        raise SystemExit("TERMINAN_PORT must be an integer 1..65535")
+    port = int(raw_port)
+    server=ThreadingHTTPServer((host,port),Handler)
     mode = "control enabled" if control.enabled() else "read-only"
-    print(f"Terminan ({mode}): http://127.0.0.1:8765")
+    print(f"Terminan ({mode}): http://127.0.0.1:{port}", flush=True)
     server.serve_forever()
