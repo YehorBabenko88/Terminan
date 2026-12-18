@@ -10,8 +10,8 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
-# Math is installed only from an independently verified, source-pinned
-# wheel by Unified. Do not resolve an unapproved Math dependency from an index.
+# Terminan has no Math dependency: it calls the Math service over HTTP
+# (TERMINAN_MATH_URL / TERMINAN_MATH_TOKEN, see terminan/math_client.py).
 
 [project.optional-dependencies]
 # MetaScalp desktop companion (formerly the separate meta_analyse repository).

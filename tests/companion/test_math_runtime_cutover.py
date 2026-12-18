@@ -1,7 +1,9 @@
-"""Installed Math SDK is the real calculation owner for Meta runtime callers.
+"""Math is the real calculation owner for Meta runtime callers, via its service.
 
-These tests exercise production import paths, not test-only helper code, and
-reject reintroduction of independent local mathematical implementations.
+Terminan reaches Math only through terminan.math_client (the versioned Math
+service API, served here by the real Math service peer in its own process).
+Expected values are pinned literals; Math's own suite pins its kernels. These
+tests reject reintroduction of independent local mathematical implementations.
 They do not claim real market provenance or a released Unified deployment.
 """
 from datetime import datetime, timedelta, timezone
@@ -10,29 +12,38 @@ from importlib import metadata
 import json
 from types import SimpleNamespace
 
-import market_profile_math as math
 import pytest
 
 from terminan.companion import core, footprint, orderflow_aggregation, orderflow_metrics
 from terminan.companion import tape_velocity, wall_tracker
 
 
-def test_runtime_calls_same_installed_math_symbols():
-    assert metadata.version("unified-math-kernels") == "0.1.0"
-    assert core.price_bucket is math.price_bucket
-    assert core.volume_profile_poc is math.volume_profile_poc
-    assert core.untouched_decimal_levels is math.untouched_decimal_levels
-    assert core.flow_window_metrics is math.flow_window_metrics
-    assert core.wall_turnover_ratios is math.wall_turnover_ratios
-    assert footprint.price_bucket is math.price_bucket
-    assert footprint.volume_profile_poc is math.volume_profile_poc
-    assert footprint.executed_volume_delta is math.executed_volume_delta
-    assert orderflow_metrics.orderflow_volume_metrics is math.orderflow_volume_metrics
-    from market_compute_api import STREAM_ABI
-    assert STREAM_ABI == "math.market.orderflow.stream.v1"
-    assert orderflow_aggregation.aggregate_orderflow_stream is math.aggregate_orderflow_stream
-    assert tape_velocity.tape_velocity_metrics is math.tape_velocity_metrics
-    assert wall_tracker.wall_notional is math.wall_notional
+def test_runtime_calls_math_only_through_the_service_client():
+    import ast
+    import pathlib
+    import terminan
+    from terminan import math_client as client
+    assert core.price_bucket is client.price_bucket
+    assert core.volume_profile_poc is client.volume_profile_poc
+    assert core.untouched_decimal_levels is client.untouched_decimal_levels
+    assert core.flow_window_metrics is client.flow_window_metrics
+    assert core.wall_turnover_ratios is client.wall_turnover_ratios
+    assert footprint.price_bucket is client.price_bucket
+    assert footprint.volume_profile_poc is client.volume_profile_poc
+    assert footprint.executed_volume_delta is client.executed_volume_delta
+    assert orderflow_metrics.orderflow_volume_metrics is client.orderflow_volume_metrics
+    assert orderflow_aggregation.STREAM_ABI == "math.market.orderflow.stream.v1"
+    assert orderflow_aggregation.aggregate_orderflow_stream is client.aggregate_orderflow_stream
+    assert tape_velocity.tape_velocity_metrics is client.tape_velocity_metrics
+    assert wall_tracker.wall_notional is client.wall_notional
+    math_modules = {"market_profile_math", "market_compute_api", "math_paper", "math_service",
+                    "market_math", "math_backtest", "math_research"}
+    for path in pathlib.Path(terminan.__file__).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                     else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+            assert not {name.split(".")[0] for name in names} & math_modules, path
+    assert client.health()["execution_authority"] is False
 
 
 def test_real_minute_and_footprint_call_math_preserving_distinct_poc_ties():
@@ -42,7 +53,6 @@ def test_real_minute_and_footprint_call_math_preserving_distinct_poc_ties():
     minute = core.new_minute(first, D("1"))
     minute.add(second)
     assert minute.poc == D("101")  # equal volumes: closest to latest close
-    assert minute.poc == math.volume_profile_poc(minute.profile, close=minute.close)
 
     view = footprint.Footprint("BTCUSDT", 0, 60_000, D("1"))
     view.add(SimpleNamespace(symbol="BTCUSDT", timestamp_ms=1_000,
@@ -54,9 +64,6 @@ def test_real_minute_and_footprint_call_math_preserving_distinct_poc_ties():
     assert view.poc == D("99")  # footprint resolves equal volumes to lower price
     assert view.delta == D("0")
     assert view.trusted is True
-    assert view.poc == math.volume_profile_poc({
-        price: cell.buy + cell.sell for price, cell in view.cells.items()
-    })
     view.add(SimpleNamespace(symbol="BTCUSDT", timestamp_ms=3_000,
                              price=D("101"), quantity=D("1"), taker_side="Buy"),
              contiguous=False)
@@ -83,7 +90,7 @@ def test_math_import_is_required_and_fail_closed_for_nonpositive_market_inputs()
     with pytest.raises(ValueError):
         core.price_bucket(D("0"), D("1"))
     with pytest.raises(ValueError):
-        math.volume_profile_poc({D("100"): D("-1")}, close=D("100"))
+        core.volume_profile_poc({D("100"): D("-1")}, close=D("100"))
 
 
 def test_legacy_runtime_paper_consumer_is_terminan_owner():
@@ -121,7 +128,8 @@ def test_legacy_runtime_paper_consumer_is_terminan_owner():
     assert actual.exit_time == base + timedelta(seconds=61)
 
     assert runtime.receive(packet(190, "103"))[0][0] == "closed_minute"
-    assert "BTCUSDT" not in runtime.paper.reference
+    assert runtime.receive(packet(191, "103")) == []  # gap fenced the entry
+    assert runtime.paper.positions == {}
 
 
 def test_legacy_runtime_cannot_write_market_or_paper_rows_after_owner_cutover():
@@ -166,7 +174,7 @@ def test_legacy_runtime_cannot_write_market_or_paper_rows_after_owner_cutover():
         assert runtime.minutes == {}
         assert runtime.paper.positions == {}
         assert runtime.paper.fills == []
-        assert runtime.paper.last_trade_time == {}
+        assert runtime.paper.math_session_open is False
 
     # Without persistence, the legacy migration fixture can still process
     # bounded offline observations; it may not claim durable results.
@@ -214,7 +222,7 @@ def test_paper_activation_during_live_monitor_refuses_before_mutation():
                         "size": "1", "price": "100"}]}})
 
     assert runtime.minutes == runtime.flow == {}
-    assert runtime.paper.last_trade_time == {}
+    assert runtime.paper.math_session_open is False
     assert runtime.paper.positions == {}
     assert runtime.paper.fills == []
 
@@ -257,5 +265,6 @@ async def test_packet_delivered_during_shutdown_cannot_reach_paper_engine(monkey
     monkeypatch.setattr(monitor.websockets, "connect", lambda *_args, **_kwargs: Socket())
     await runtime.run()
     assert not runtime.running
-    assert runtime.minutes == runtime.paper.last_trade_time == {}
+    assert runtime.minutes == {}
+    assert runtime.paper.math_session_open is False
     assert runtime.paper.fills == []

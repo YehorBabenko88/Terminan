@@ -1,6 +1,6 @@
 # Source-owned integration contract (proposal v1)
 
-Terminan must not connect to Bybit or run a market-data WebSocket. Cluster Grid owns exchange subscriptions and authoritative data; Strattester owns historical strategies and simulation execution. Both sources should expose authenticated internal read-only APIs / event streams on the existing private network. Terminan consumes them, with no new database.
+Terminan must not connect to Bybit or run a market-data WebSocket. Cluster Grid owns exchange subscriptions, authoritative data and the distribution of compute jobs; Math performs all computations, including strategy backtests. Grid exposes authenticated HTTP APIs on the existing private network; Terminan consumes them, with no new database, and sends only the allowlisted operator commands listed below.
 
 ## Cluster Grid gateway
 
@@ -11,13 +11,41 @@ Terminan must not connect to Bybit or run a market-data WebSocket. Cluster Grid 
 - GET /internal/v1/tape?symbol=&from_ms=&to_ms=: source-executed trades, not aggregate candle volume.
 - GET /internal/v1/events?symbol=&cursor=: incremental book/tape events with sequence and reconnect gap detection; transport is source-owned. Terminan does not open an exchange WebSocket.
 
-## Strattester gateway
+## Backtest results gateway (historical proposal; superseded by Grid compute jobs below)
 
 - GET /internal/v1/runs?symbol=: immutable run ID, strategy/version, timeframe, dataset fingerprint, parameters, coverage, completion/fencing status.
 - GET /internal/v1/runs/{run_id}/trades?cursor=: authoritative per-trade entry/exit timestamps, price, direction, quantity, fees, realized PnL, stop/target, reason, execution assumptions.
 - GET /internal/v1/runs/{run_id}/signals?cursor=: evaluated strategy events, including POC-close signals with candle timestamp, POC level, direction, decision reason and whether an order was actually simulated.
 - GET /internal/v1/runs/{run_id}/metrics: metrics and denominator, sample count, drawdown, fee/slippage assumptions.
 - GET /internal/v1/science?run_id=: method/version, hypotheses, datasets, confidence, out-of-sample splits, charts, artifacts and publication/fencing status.
+
+## Grid coordinator views and compute jobs (implemented, r73 contract)
+
+Terminan calls these with `x-grid-token`; answers are capped (1 MiB views,
+64 KiB control answers), must be JSON objects and are projected onto known
+fields. Unknown fields are ignored.
+
+- `GET /health` -> `{ok: bool, service, runtime_state}`.
+- `GET /status` -> `{nodes: {node_id: {...}}, assignments: {node_id: [SYMBOL]}, instrument_count: int}`.
+- `GET /lifecycle` -> `{phase, completed: [str], details: {}, capabilities: {str: bool}, updated_at}`.
+- `GET /control/update/status` -> `{running: bool, state, version, current, previous, pending, ...}`.
+- `GET /compute/jobs?limit=` -> `{jobs: [job]}`; `GET /compute/jobs/{job_id}` -> `job`; a job is
+  `{job_id, status, job_type?, node_id?, attempts?, created_at?, updated_at?, started_at?, finished_at?, error?, request?}`
+  where `request` is the `math.backtest.job.v1` request. Grid 404 -> Terminan 404.
+- `GET /compute/jobs/{job_id}/result` -> a `math.backtest.result.v1` document, either at the top
+  level or as `{result: <document>}`; `job_id` must match; `execution_authority` and
+  `trading_authorized` must be `false`.
+- `POST /compute/jobs` (request without `job_id`) and `POST /compute/jobs/{job_id}/cancel` (`{}`)
+  -> `{job_id, status}`.
+- `POST /nodes/{node_id}/commands` `{action}` with `action` in `pause|resume|restart` only
+  -> `{command_id, status}`.
+
+Grid 400/404/409/422 on a control call -> Terminan `GRID_REFUSED` (404/409);
+any other failure -> 503 `Grid unavailable`. Grid error text is never relayed.
+
+## Retired Meta data (one-time import)
+
+The retired Meta `meta_analyse` schema reaches Terminan only as a UNI export bundle (`uni.donor-retirement.meta-export.v1`), never as a database connection. `paper_fills` goes to `PaperReplayLedger.import_meta_fills`; `level_map` and `level_sync_journal` (INGEST) and `checkpoints` (ARCHIVE_ONLY) go to `terminan.meta_levels_import`, which verifies the whole bundle before reading its own tables and stores them in a dedicated local SQLite file with an acceptance receipt (`terminan.meta-levels-import-receipt.v1`). Grid and Math tables in the bundle are verified but never read.
 
 ## Semantics
 

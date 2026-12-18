@@ -1,4 +1,8 @@
-"""Preserve frozen Strattester research history without admitting it to execution."""
+"""Preserve frozen donor research-result history without admitting it to execution.
+
+The archived rows came from the retired backtest donor; current backtests run
+in Math and are served by Grid (``/compute/jobs``).
+"""
 
 from hashlib import sha256
 import json
@@ -8,6 +12,8 @@ import re
 from .paper_ledger import ReplayConflict, canonical_json
 
 
+# Stored schema id: kept unchanged for compatibility with receipts and archives
+# already written under this name. Do not rename.
 _SCHEMA = "terminan.strattester.result_archive.v1"
 _TABLES = {"research_results": 4, "staged_research_results": 1}
 _LEGACY_TABLE = "research_results"
@@ -18,7 +24,7 @@ _MAX_TABLE_BYTES = 2**30
 
 def _check_tables(tables):
     if type(tables) is not dict or tables.keys() not in ({_LEGACY_TABLE}, _TABLES.keys()):
-        raise ValueError("invalid Strattester result table set")
+        raise ValueError("invalid archived research result table set")
     return tuple(table for table in _TABLES if table in tables)
 
 
@@ -39,7 +45,7 @@ def _pack(table, row, *, legacy=False):
     start = int(table == "staged_research_results")
     width = 6 if legacy else start + 9
     if type(row) not in (list, tuple) or len(row) != width:
-        raise ValueError("invalid Strattester result width")
+        raise ValueError("invalid archived research result width")
     created_at, metrics = row[start + 4:start + 6]
     job, lease, generation = (None, 0, 0) if legacy else row[start + 6:]
     if (any(type(value) is not str for value in row[:start + 4])
@@ -48,7 +54,7 @@ def _pack(table, row, *, legacy=False):
             or (job is not None and type(job) is not str)
             or any(type(value) is not int or not -(2**63) <= value < 2**63
                    for value in (lease, generation))):
-        raise ValueError("invalid Strattester result fields")
+        raise ValueError("invalid archived research result fields")
     # SQLite REAL can preserve either infinity even though JSON numbers
     # cannot. Encode it as a tagged string in this position only.
     encoded = list(row)
@@ -56,7 +62,7 @@ def _pack(table, row, *, legacy=False):
         encoded[start + 4] = created_at.hex()
     raw = canonical_json(encoded)
     if len(raw) > _MAX_ROW_BYTES:
-        raise ValueError("Strattester result row byte limit")
+        raise ValueError("Archived research result row byte limit")
     return tuple(row[:_TABLES[table]]), raw
 
 
@@ -69,9 +75,9 @@ def _scan(table, rows, record=None, *, legacy=False):
         count += 1
         size += len(raw)
         if count > _MAX_ROWS or size > _MAX_TABLE_BYTES:
-            raise ValueError("Strattester archive limit")
+            raise ValueError("Archived research archive limit")
         if previous is not None and key <= previous:
-            raise ValueError("duplicate or unordered Strattester result key")
+            raise ValueError("duplicate or unordered archived research result key")
         previous = key
         digest.update(len(raw).to_bytes(4, "big"))
         digest.update(raw)
@@ -114,10 +120,10 @@ class ResearchArchive:
         _source_id(source_id)
         names = _check_tables(tables)
         if type(receipt) is not dict:
-            raise ValueError("invalid Strattester archive receipt")
+            raise ValueError("invalid archived research archive receipt")
         expected_raw = canonical_json(receipt)
         if len(expected_raw) > 4096:
-            raise ValueError("Strattester archive receipt byte limit")
+            raise ValueError("Archived research archive receipt byte limit")
         expected = json.loads(expected_raw)
         source_sha = _snapshot_digest(expected.get("source_snapshot_sha256"))
 
@@ -144,7 +150,7 @@ class ResearchArchive:
                                         legacy=len(names) == 1)
             result = _receipt(source_sha, received)
             if canonical_json(result) != expected_raw:
-                raise ValueError("Strattester rows do not match the source receipt")
+                raise ValueError("Archived research rows do not match the source receipt")
             self._verify(database, source_id, result)
             if archived is None:
                 database.execute("INSERT INTO archived_research_v1 VALUES (?, ?)",
@@ -193,7 +199,7 @@ class ResearchArchive:
             if canonical_json(_receipt(receipt["source_snapshot_sha256"], tables)) != canonical_json(receipt):
                 raise ValueError("archived rows do not match receipt")
         except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("Strattester archive integrity failure") from exc
+            raise RuntimeError("Archived research archive integrity failure") from exc
 
     def read_snapshot(self, source_id):
         """Yield (table, disposition, original row) after verifying the snapshot."""
@@ -205,7 +211,7 @@ class ResearchArchive:
             try:
                 receipt = json.loads(archived)
             except (TypeError, ValueError) as exc:
-                raise RuntimeError("Strattester archive integrity failure") from exc
+                raise RuntimeError("Archived research archive integrity failure") from exc
             self._verify(database, source_id, receipt)
             names = _check_tables(receipt["tables"])
             legacy = len(names) == 1

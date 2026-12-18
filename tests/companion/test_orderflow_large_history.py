@@ -98,15 +98,13 @@ def test_100k_generator_unknown_side_and_price_bucket_count():
 def test_math_batch_limit_remains_strict_and_stream_bucket_budget_is_bounded():
     """Streaming is a separate bounded Math contract, not a batch-limit bypass."""
     import pytest
-    from market_compute_api import STREAM_ABI
-    from market_profile_math import aggregate_orderflow, MAX_ORDERFLOW_BATCH
+    from terminan.math_client import STREAM_ABI
     from terminan.companion.orderflow_aggregation import aggregate_by_time
 
+    # Math's own suite pins its 20k batch limit (INVALID_AGGREGATE_BATCH);
+    # Terminan uses only the stream ABI through the Math service.
     assert STREAM_ABI == "math.market.orderflow.stream.v1"
-    assert MAX_ORDERFLOW_BATCH == 20_000
     rows = [(0, Decimal("100"), Decimal("1"), "buy")] * 20_001
-    with pytest.raises(ValueError, match="INVALID_AGGREGATE_BATCH"):
-        aggregate_orderflow(rows, mode="time", interval_ms=1000)
     streamed = aggregate_by_time((Trade(*row) for row in rows), 1000)
     assert len(streamed) == 1
     assert streamed[0][1].trade_count == 20_001

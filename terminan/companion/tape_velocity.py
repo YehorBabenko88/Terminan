@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
-from market_profile_math import tape_velocity_metrics
+from terminan.math_client import tape_velocity_metrics
 
 @dataclass(frozen=True)
 class TapeSnapshot:

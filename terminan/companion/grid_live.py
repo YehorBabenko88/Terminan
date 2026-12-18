@@ -16,11 +16,11 @@ The session reconnects with backoff; a reconnect is a gap for both streams.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 from decimal import Decimal, InvalidOperation
 
+from ..data import _decode_response
 from .health import HealthTracker
 from .integrity import ExecutionAggregator
 from .market_telemetry import MarketTelemetry
@@ -116,7 +116,10 @@ class GridLiveSession:
                 async with self._open() as socket:
                     delay = 1
                     async for raw in socket:
-                        await self.handle(json.loads(raw))
+                        event = _decode_response(raw.encode("utf-8") if isinstance(raw, str) else raw)
+                        if type(event) is not dict:
+                            raise ValueError("Grid live message is not a JSON object")
+                        await self.handle(event)
                 reason = "grid_closed"
             except asyncio.CancelledError:
                 raise

@@ -1,4 +1,9 @@
-"""Test the pinned installed Grid → Terminan → Math cohort without a live DB."""
+"""Test the pinned installed Grid → Terminan → Math cohort without a live DB.
+
+Grid and Terminan are installed in TERMINAN_COHORT_PATH. Math is not: it is
+reached through the real Math service (tests/math_service_peer.py), run from
+a separate Math environment named by TERMINAN_TEST_MATH_PYTHON.
+"""
 
 from decimal import Decimal, localcontext
 import os
@@ -13,12 +18,14 @@ if not sys.flags.isolated:
 
 WHEEL_ROOT = Path(os.environ["TERMINAN_COHORT_PATH"]).resolve(strict=True)
 sys.path.insert(0, str(WHEEL_ROOT))
+sys.path.append(str(Path(__file__).resolve().parent))  # math_service_peer only
 
-import market_compute_api
-import market_profile_math
+import math_service_peer
 from grid import history_snapshot
 from grid.provenance import digest
-from terminan import levels
+from terminan import levels, math_client
+
+math_service_peer.ensure()
 
 
 DAY = 86_400_000
@@ -81,8 +88,11 @@ def rehash(snapshot):
 
 class InstalledGridLevelsTests(unittest.TestCase):
     def test_packages_resolve_from_installed_wheel_root(self):
-        for module in (levels, history_snapshot, market_compute_api, market_profile_math):
+        for module in (levels, history_snapshot, math_client):
             self.assertTrue(Path(module.__file__).resolve().is_relative_to(WHEEL_ROOT))
+        import importlib.util
+        for name in ("market_compute_api", "market_profile_math", "math_service"):
+            self.assertIsNone(importlib.util.find_spec(name), name)
 
     def test_exact_sequences_produce_levels_with_independent_fixture_pins(self):
         for timeframe, minutes in (("1h", 60), ("4h", 240), ("1d", 1440), ("1w", 10080)):
@@ -117,12 +127,12 @@ class InstalledGridLevelsTests(unittest.TestCase):
                     scan(damaged, damaged["dataset_fingerprint"], "1h", 60)
             compute.assert_not_called()
 
-    def test_installed_math_rounds_tick_boundaries_independently_of_context(self):
+    def test_math_service_rounds_tick_boundaries_independently_of_context(self):
         for precision in (3, 5, 6, 28):
             with self.subTest(precision=precision), localcontext() as context:
                 context.prec = precision
                 for price, expected in (("100.005", "100.01"), ("12345.675", "12345.68")):
-                    self.assertEqual(market_profile_math.price_bucket(
+                    self.assertEqual(math_client.price_bucket(
                         Decimal(price), Decimal("0.01")), Decimal(expected))
 
 

@@ -1,6 +1,7 @@
 """MetaScalp localhost REST client. No sockets are bound by this application."""
 from __future__ import annotations
 import httpx
+from ..data import _decode_response
 from .http_client import ManagedAsyncClient
 import asyncio
 
@@ -15,11 +16,11 @@ class MetaScalp:
             try:
                 resp = await self.client.get(root + "/ping")
                 if resp.is_success:
-                    data = resp.json()
+                    data = _decode_response(resp.content)
                     if isinstance(data, dict) and "meta" in str(data).lower():
                         self.base = root
                         return root
-            except (httpx.HTTPError, ValueError):
+            except (httpx.HTTPError, ValueError, RecursionError):
                 continue
         raise ConnectionError("MetaScalp not found on localhost ports 17845..17855")
 
@@ -32,7 +33,7 @@ class MetaScalp:
             try:
                 resp = await self.client.request(method, self.base + endpoint, **kwargs)
                 resp.raise_for_status()
-                return resp.json() if resp.content else None
+                return _decode_response(resp.content) if resp.content else None
             except (httpx.TransportError, httpx.HTTPStatusError):
                 if attempt == attempts - 1:
                     self.base = None

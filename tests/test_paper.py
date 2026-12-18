@@ -1,4 +1,4 @@
-"""Stage 8 Meta PaperEngine deterministic parity and canonical Math SDK boundary."""
+"""Meta POC paper strategy executed by the Math service, viewed by Terminan."""
 import http.client
 import json
 import sys
@@ -11,6 +11,13 @@ from unittest import mock
 
 from terminan.paper import (ClosedMinute, ExecutionTrade, PaperEngine,
                             STRATEGIES, replay_paper)
+
+
+def setUpModule():
+    # Math is reached only via the real Math service (see math_service_peer).
+    import math_service_peer
+    math_service_peer.ensure()
+
 
 T = datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc)
 
@@ -76,7 +83,6 @@ class PaperMigrationTests(unittest.TestCase):
         e.on_closed_minute("BTCUSDT", minute(at=T + timedelta(minutes=1)))
         with self.assertRaises(ValueError):
             e.on_closed_minute("BTCUSDT", minute())
-        self.assertEqual(e.reference["BTCUSDT"][0], T + timedelta(minutes=1))
 
     def test_unclosed_minute_and_gap_fence_new_entries(self):
         e = PaperEngine()
@@ -105,61 +111,34 @@ class PaperMigrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             PaperEngine(notional=D("-1"))
 
-    def test_math_sdk_compute_batch_is_real_consumer_not_local_poc_copy(self):
-        request = {
-            "schema": "math.market.compute.v1",
-            "execution_authority": False,
-            "source": {"snapshot_sha256": "a" * 64, "as_of_ms": 1,
-                       "units": {"price": "quote/base", "volume": "base"}},
-            "operations": [{"operation": "volume_profile_poc",
-                            "input": {"profile": [
-                                {"price": "100", "volume": "3"},
-                                {"price": "101", "volume": "3"}],
-                                "close": "101"}}],
-        }
-        calls = []
-        def sdk(value):
-            calls.append(value)
-            return {
-                "schema": "math.market.result.v1",
-                "execution_authority": False,
-                "trading_authorized": False,
-                "provenance": "CALLER_SUPPLIED_UNATTESTED",
-                "source": request["source"],
-                "results": [{"operation": "volume_profile_poc",
-                             "value": "101"}],
-            }
-        module = types.ModuleType("market_compute_api")
-        module.compute_batch = sdk
+    def test_execution_happens_in_math_not_in_terminan(self):
+        import os
+        from terminan import math_client, paper
+        for name in ("apply_sizing", "ruin_stats", "trade_net_pnl", "Position"):
+            self.assertFalse(hasattr(paper, name), name)
         e = PaperEngine()
-        with mock.patch.dict(sys.modules, {"market_compute_api": module}):
-            e.on_math_closed_minute("BTCUSDT", T, request)
-        self.assertEqual(calls, [request])
-        self.assertEqual(e.reference["BTCUSDT"], (T, D("101")))
+        e.enabled = True
+        with mock.patch.dict(os.environ, {"TERMINAN_MATH_URL": "http://127.0.0.1:9"}):
+            with self.assertRaises(math_client.MathUnavailable):
+                e.on_closed_minute("BTCUSDT", minute())
+        e.on_closed_minute("BTCUSDT", minute())
+        self.assertIsNotNone(e._session_id)
+        e.close()
+        self.assertIsNone(e._session_id)
 
-    def test_math_unattested_result_never_grants_live_authority(self):
-        request = {
-            "schema": "math.market.compute.v1", "execution_authority": False,
-            "source": {"snapshot_sha256": "a" * 64, "as_of_ms": 1,
-                       "units": {"price": "quote/base", "volume": "base"}},
-            "operations": [{"operation": "volume_profile_poc",
-                            "input": {"profile": [], "close": "100"}}],
-        }
+    def test_running_rules_are_applied_by_math(self):
         e = PaperEngine()
+        e.enabled = True
+        e.on_closed_minute("BTCUSDT", minute())
+        e.threshold = D("0.05")  # 102 is no longer 5% above POC 100
+        e.on_trade(trade(61, "102"))
+        self.assertEqual(e.positions, {})
+        e.threshold = D("0.015")
+        e.on_closed_minute("BTCUSDT", minute(at=T + timedelta(minutes=1)))
+        e.on_trade(trade(121, "102"))
+        self.assertEqual(e.positions["BTCUSDT"].side, "short")
         with self.assertRaises(ValueError):
-            e.on_math_closed_minute(
-                "BTCUSDT", T, request,
-                compute=lambda req: {"schema": "math.market.result.v1",
-                                     "trading_authorized": True,
-                                     "results": [{"operation": "volume_profile_poc",
-                                                  "value": "100"}]},
-            )
-        self.assertEqual(e.reference, {})
-        with self.assertRaises(ValueError):
-            e.on_math_closed_minute("BTCUSDT", T,
-                                    {**request, "execution_authority": True},
-                                    compute=lambda _: None)
-        self.assertEqual(e.reference, {})
+            e.fee_rate = D("1")
 
 
 def offline_request():
@@ -169,7 +148,7 @@ def offline_request():
         "run_id": "offline-001",
         "source": {
             "snapshot_sha256": "a" * 64,
-            "as_of_ms": start_ms,
+            "as_of_ms": start_ms + 62000,
             "units": {"price": "quote/base", "volume": "base"},
         },
         "parameters": {},
@@ -191,15 +170,11 @@ def offline_request():
     }
 
 
-def mock_math(request):
-    return {
-        "schema": "math.market.result.v1",
-        "execution_authority": False,
-        "trading_authorized": False,
-        "provenance": "CALLER_SUPPLIED_UNATTESTED",
-        "source": request["source"],
-        "results": [{"operation": "volume_profile_poc", "value": "100"}],
-    }
+def replay_without_math(request):
+    """Replay that must be answered from the durable ledger, not by Math."""
+    with mock.patch("terminan.math_client.paper_replay",
+                    side_effect=AssertionError("Math must not be invoked")):
+        return replay_paper(request)
 
 
 class OfflinePaperApiTests(unittest.TestCase):
@@ -214,14 +189,14 @@ class OfflinePaperApiTests(unittest.TestCase):
         explicit["strategy"] = {
             "id": registered[0].id, "version": registered[0].version
         }
-        result = replay_paper(explicit, compute=mock_math)
+        result = replay_paper(explicit)
         self.assertEqual(result["strategy"]["version"], "1")
         self.assertEqual(len(result["fills"]), 1)
 
     def test_replay_has_stable_digest_and_no_order_authority(self):
         request = offline_request()
-        first = replay_paper(request, compute=mock_math)
-        second = replay_paper(request, compute=mock_math)
+        first = replay_paper(request)
+        second = replay_paper(request)
         self.assertEqual(first, second)
         self.assertEqual(first["schema"], "terminan.paper.result.v1")
         self.assertEqual(first["strategy"]["id"], "meta.poc.next_minute")
@@ -258,7 +233,7 @@ class OfflinePaperApiTests(unittest.TestCase):
         for request in invalid:
             with self.subTest(case=str(request)[:90]):
                 with self.assertRaises(ValueError):
-                    replay_paper(request, compute=mock_math)
+                    replay_paper(request)
 
     def test_single_existing_terminal_renders_offline_paper_route(self):
         from importlib.resources import files
@@ -274,122 +249,41 @@ class OfflinePaperApiTests(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from terminan.server import Handler
 
-        module = types.ModuleType("market_compute_api")
-        module.compute_batch = mock_math
-        with mock.patch.dict(sys.modules, {"market_compute_api": module}):
-            with mock.patch.object(Handler, "log_message", return_value=None):
-                server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-                server.daemon_threads = True
-                worker = threading.Thread(target=server.serve_forever,
-                                          daemon=True)
-                worker.start()
-                try:
-                    def post(path, payload, *, origin=None):
-                        conn = http.client.HTTPConnection(
-                            "127.0.0.1", server.server_port, timeout=3)
-                        headers = {"Content-Type": "application/json"}
-                        if origin is not None:
-                            headers["Origin"] = origin
-                        try:
-                            conn.request("POST", path, body=json.dumps(payload),
-                                         headers=headers)
-                            response = conn.getresponse()
-                            return response.status, json.loads(response.read()) \
-                                if response.status != 404 else None
-                        finally:
-                            conn.close()
-                    status, response = post("/api/paper/replay", offline_request())
-                    self.assertEqual(status, 200)
-                    self.assertEqual(response["status"], "OFFLINE_UNATTESTED")
-                    self.assertEqual(len(response["fills"]), 1)
-                    rejected, _ = post("/api/paper/replay", offline_request(),
-                                       origin="http://attacker.invalid")
-                    self.assertEqual(rejected, 400)
-                    not_found, _ = post("/api/orders", offline_request())
-                    self.assertEqual(not_found, 404)
-                finally:
-                    server.shutdown()
-                    server.server_close()
-                    worker.join(timeout=3)
-                    self.assertFalse(worker.is_alive())
-
-
-class TradingSizingOwnershipTests(unittest.TestCase):
-    """Pinned Math history_sizing execution policy before owner cutover."""
-
-    @staticmethod
-    def rows():
-        return [
-            {"signal_id": "a", "pnl": -2.0, "fees": .2, "slippage": .1,
-             "mfe": 4, "mae": -3},
-            {"signal_id": "b", "pnl": -1.0, "fees": .2, "slippage": .1,
-             "mfe": 2, "mae": -1},
-            {"signal_id": "c", "pnl": 3.0, "fees": .2, "slippage": .1,
-             "mfe": 5, "mae": -1},
-            {"signal_id": "d", "pnl": 4.0, "fees": .2, "slippage": .1},
-        ]
-
-    def test_fixed_policy_is_original_identity(self):
-        from terminan.paper import apply_sizing
-        rows = self.rows()
-        actual = apply_sizing(rows)
-        self.assertEqual(rows, [
-            {k: v for k, v in row.items()} for row in self.rows()
-        ])
-        self.assertEqual([row["size_multiplier"] for row in actual], [1.] * 4)
-        self.assertEqual([row["pnl"] for row in actual], [-2., -1., 3., 4.])
-
-    def test_martingale_loss_streak_matches_pinned_policy(self):
-        from terminan.paper import apply_sizing
-        rows = apply_sizing(self.rows(), "MARTINGALE",
-                            base_size=1, multiplier=2, max_steps=3, max_size=4)
-        self.assertEqual([row["size_multiplier"] for row in rows], [1, 2, 4, 1])
-        self.assertEqual([row["pnl"] for row in rows], [-2., -2., 12., 4.])
-        self.assertEqual([row["fees"] for row in rows], [.2, .4, .8, .2])
-        self.assertEqual([row["slippage"] for row in rows], [.1, .2, .4, .1])
-
-    def test_antimartingale_win_streak_matches_pinned_policy(self):
-        from terminan.paper import apply_sizing
-        rows = [
-            {"pnl": 1., "fees": 0., "slippage": 0.},
-            {"pnl": 2., "fees": 0., "slippage": 0.},
-            {"pnl": -1., "fees": 0., "slippage": 0.},
-            {"pnl": 1., "fees": 0., "slippage": 0.},
-        ]
-        sized = apply_sizing(rows, "ANTI_MARTINGALE", max_size=4)
-        self.assertEqual([r["size_multiplier"] for r in sized], [1, 2, 4, 1])
-        with self.assertRaises(ValueError):
-            apply_sizing(rows, mode="UNKNOWN")
-
-    def test_equity_and_ruin_original_thresholds(self):
-        from terminan.paper import ruin_stats, trade_net_pnl
-        rows = self.rows()
-        self.assertAlmostEqual(trade_net_pnl(rows[0]), -2.3)
-        report = ruin_stats(rows, starting_equity=10, ruin_fraction=.5)
-        value = 10.0
-        peak = value
-        minimum = value
-        max_drawdown = 0.0
-        ruined = False
-        for row in rows:
-            value += float(row["pnl"]) - float(row["fees"]) - float(row["slippage"])
-            peak = max(peak, value)
-            minimum = min(minimum, value)
-            max_drawdown = max(max_drawdown, peak - value)
-            ruined |= value <= 5.0
-        self.assertEqual(report, {
-            "ending_equity": value, "min_equity": minimum,
-            "max_drawdown": max_drawdown, "ruin_threshold": 5.0,
-            "ruined": ruined,
-        })
-
-    def test_old_source_import_never_required(self):
-        from terminan import paper
-        from terminan.contracts import StrategyRegistry
-        self.assertIsInstance(paper.STRATEGIES, StrategyRegistry)
-        self.assertTrue(callable(paper.apply_sizing))
-        self.assertTrue(callable(paper.ruin_stats))
-        self.assertTrue(callable(paper.trade_net_pnl))
+        with mock.patch.object(Handler, "log_message", return_value=None):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server.daemon_threads = True
+            worker = threading.Thread(target=server.serve_forever,
+                                      daemon=True)
+            worker.start()
+            try:
+                def post(path, payload, *, origin=None):
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", server.server_port, timeout=3)
+                    headers = {"Content-Type": "application/json"}
+                    if origin is not None:
+                        headers["Origin"] = origin
+                    try:
+                        conn.request("POST", path, body=json.dumps(payload),
+                                     headers=headers)
+                        response = conn.getresponse()
+                        return response.status, json.loads(response.read()) \
+                            if response.status != 404 else None
+                    finally:
+                        conn.close()
+                status, response = post("/api/paper/replay", offline_request())
+                self.assertEqual(status, 200)
+                self.assertEqual(response["status"], "OFFLINE_UNATTESTED")
+                self.assertEqual(len(response["fills"]), 1)
+                rejected, _ = post("/api/paper/replay", offline_request(),
+                                   origin="http://attacker.invalid")
+                self.assertEqual(rejected, 400)
+                not_found, _ = post("/api/orders", offline_request())
+                self.assertEqual(not_found, 404)
+            finally:
+                server.shutdown()
+                server.server_close()
+                worker.join(timeout=3)
+                self.assertFalse(worker.is_alive())
 
 
 if __name__ == "__main__":

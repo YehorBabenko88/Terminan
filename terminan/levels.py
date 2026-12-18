@@ -150,12 +150,11 @@ def levels_from_grid_series(snapshot, *, trusted_fingerprint, symbol, market_typ
 
 
 def untouched_levels(candles, timeframe, as_of_ms, *, tick_size=0, max_levels=200):
-    from market_compute_api import TIMEFRAME_LEVELS_ABI, untouched_timeframe_levels
+    from .math_client import untouched_timeframe_levels
 
-    if TIMEFRAME_LEVELS_ABI != "math.market.levels.binary64.v1":
-        raise RuntimeError("unsupported Math levels ABI")
-    return untouched_timeframe_levels(candles, timeframe, as_of_ms,
-                                     tick_size=tick_size, max_levels=max_levels)
+    # Math service kernel math.market.levels.binary64.v1 (see math_client).
+    return untouched_timeframe_levels(list(candles), timeframe, as_of_ms,
+                                      tick_size=tick_size, max_levels=max_levels)
 
 
 def merge_levels(series, as_of_ms, *, tick_size=0):
