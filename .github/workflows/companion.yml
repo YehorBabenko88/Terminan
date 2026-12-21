@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: YehorBabenko88/math
-          ref: 453f506d1c0e9b966451d215c5edf79a388bb1b2
+          ref: 537e6079b91ecb377f6c00dbd31215a1d10491e1
           path: upstream/math
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C upstream/math rev-parse HEAD)" = 453f506d1c0e9b966451d215c5edf79a388bb1b2
+          test "$(git -C upstream/math rev-parse HEAD)" = 537e6079b91ecb377f6c00dbd31215a1d10491e1
           py=$("${{ steps.math-python.outputs.python-path }}" -c "import os,venv; d=os.path.join(os.environ['RUNNER_TEMP'],'math-env'); venv.create(d, with_pip=True); print(os.path.join(d,'Scripts','python.exe') if os.name=='nt' else os.path.join(d,'bin','python'))")
           "$py" -m pip install --no-deps ./upstream/math
           "$py" -c "import math_service"
