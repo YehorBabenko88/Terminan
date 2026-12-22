@@ -1,5 +1,10 @@
 # Terminan
 
+> **Moved.** Development of this module continues in the `terminan/` folder of the
+> YehorBabenko88/trade repository, which holds all four modules (uni, grid, math,
+> terminan) with this repository's full history. This repository is kept read-only
+> for reference; commits pinned elsewhere stay available here and in trade.
+
 The operator's window into the whole system: market charts, research and
 backtest results, fleet and Grid state, and an allowlisted operator control
 MVP that forwards commands to Grid. No order submission. Terminan collects no
